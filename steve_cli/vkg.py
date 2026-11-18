@@ -61,6 +61,17 @@ def _post(url: str, token: str = "", **kwargs) -> requests.Response:
         sys.exit(1)
 
 
+def _delete(url: str, token: str = "", **kwargs) -> requests.Response:
+    headers = kwargs.pop("headers", {})
+    if token:
+        headers.setdefault("Authorization", f"Bearer {token}")
+    try:
+        return requests.delete(url, timeout=10, headers=headers, **kwargs)
+    except requests.exceptions.ConnectionError:
+        click.secho(f"Cannot reach VKG control plane at {url}", fg="red", err=True)
+        sys.exit(1)
+
+
 def _status_color(s: str) -> str:
     colors = {"running": "green", "starting": "yellow", "error": "red", "stopped": "white"}
     return click.style(s, fg=colors.get(s, "white"))
@@ -100,6 +111,8 @@ def ls_cmd(ctx: click.Context):
         click.echo(
             f"{i['name']:<20} {_status_color(i['status']):<21} {str(concepts):>8} {str(entities):>8} {str(props):>6}  {sparql}"
         )
+        if i["status"] == "error":
+            click.secho(f"  {'':20} hint: run `steve vkg logs {i['name']}` to see why", dim=True)
 
 
 @vkg.command("status")
@@ -134,6 +147,11 @@ def start_cmd(ctx: click.Context, name: str):
         sys.exit(1)
     r.raise_for_status()
     d = r.json()
+    if d["status"] == "error":
+        click.secho(f"✗ {name}: failed to start — run `steve vkg logs {name}` for details", fg="red", err=True)
+        if d.get("error"):
+            click.secho(f"  {d['error']}", fg="red", err=True)
+        sys.exit(1)
     click.secho(f"✓ {name}: {d['status']} (port {d['port']})", fg="green")
 
 
@@ -188,6 +206,22 @@ def sparql_cmd(ctx: click.Context, name: str, query: str, fmt: str):
     for row in rows:
         click.echo("  ".join(row[i].ljust(col_widths[i]) for i in range(len(vars_))))
     click.echo(f"\n{len(bindings)} row(s)")
+
+
+@vkg.command("delete")
+@click.argument("name")
+@click.pass_context
+def delete_cmd(ctx: click.Context, name: str):
+    """Stop and permanently remove a VKG slot and its artifacts."""
+    base = _vkg_url(ctx.obj["url"])
+    r = _delete(f"{base}/vkg/{name}", token=ctx.obj["token"])
+    if r.status_code == 404:
+        click.secho(f"VKG '{name}' not found.", fg="red", err=True)
+        sys.exit(1)
+    if r.status_code not in (200, 204):
+        click.secho(f"Delete failed: {r.status_code} {r.text[:200]}", fg="red", err=True)
+        sys.exit(1)
+    click.secho(f"✓ {name}: deleted", fg="yellow")
 
 
 @vkg.command("logs")

@@ -647,6 +647,11 @@ def _resolve_closure_local(manifest: dict, cwd: Path) -> dict:
             uri = data.get("uri") or data.get("id", path)
             _visit(uri, data)
 
+    # Consumer manifests have no local packages: list; resolve concepts from dependencies via vkg_modules
+    for dep_uri in manifest.get("dependencies", []):
+        dep_data = _load_yaml_for_uri(dep_uri)
+        _visit(dep_uri, dep_data)
+
     return {"root": root_uri, "resolved": visited, "concepts": all_concepts, "errors": errors}
 
 
@@ -858,7 +863,15 @@ def _compile_local(manifest: dict, cwd: Path) -> tuple[dict, list[str]]:
         binding_path = path
         break
     if not binding_path:
-        click.secho("No bindings entry in manifest", fg="red", err=True)
+        # Consumer manifests have no local bindings: list; resolve from compile.binding URI
+        binding_uri = manifest.get("compile", {}).get("binding", "")
+        if binding_uri:
+            uri_dir = cwd / "vkg_modules" / _uri_to_path(binding_uri)
+            yamls = sorted(uri_dir.glob("*.yaml")) if uri_dir.exists() else []
+            if yamls:
+                binding_path = str(yamls[0].relative_to(cwd))
+    if not binding_path:
+        click.secho("No bindings entry in manifest (and compile.binding URI not found in vkg_modules)", fg="red", err=True)
         sys.exit(1)
 
     full = cwd / binding_path
