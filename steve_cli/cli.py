@@ -1273,6 +1273,16 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
     for ef in env_files:
         load_dotenv(ef)
 
+    # Stage names (e.g. "dev", "prod", user-defined) are environment shortcuts, not workspace names
+    from steve_cli.config import get_section as _get_section
+    _stages = _get_section("stage")
+    _env_shortcut: str | None = None
+    _env_base_url: str | None = None
+    if workspace_name_arg in _stages:
+        _env_shortcut = workspace_name_arg
+        _env_base_url = _stages[workspace_name_arg][0]
+        workspace_name_arg = None
+
     resolved_workspace = workspace_id or os.getenv("WORKSPACE_ID") or workspace_name_arg
     workspace_name = workspace_name_opt or os.getenv("WORKSPACE_NAME") or resolved_workspace
 
@@ -1282,8 +1292,8 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
             click.secho("Token must start with 'stp_'. Create one in the workspace CLI Access tab.", fg="red", err=True)
             raise SystemExit(1)
         if not resolved_workspace:
-            click.secho("Could not resolve workspace ID. Set WORKSPACE_ID in .env or pass --workspace.", fg="red", err=True)
-            raise SystemExit(1)
+            resolved_workspace = "__platform__"
+            workspace_name = workspace_name or "platform"
         click.echo(f"\nYou are about to log in to workspace {click.style(workspace_name, fg='cyan', bold=True)} ({resolved_workspace})")
         save_credentials(resolved_workspace, token, base_url=base_url, workspace_name=workspace_name, expires_at=expires_at)
         if base_url:
@@ -1309,17 +1319,90 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
         click.secho(f"Logged in. Credentials saved to ~/.steve/credentials.json", fg="green")
         return
 
-    if not resolved_workspace:
+    if not resolved_workspace and not _env_shortcut:
         click.secho("WORKSPACE_ID is not set. Source your .env file or pass --workspace.", fg="yellow")
         raise SystemExit(1)
+
+    # If the workspace identifier looks like a name (not a UUID), try to resolve it via the API
+    import re as _re
+    _uuid_pattern = _re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', _re.I)
+    if resolved_workspace and not _uuid_pattern.match(resolved_workspace):
+        from steve_cli.auth import get_any_valid_token as _gat
+        import urllib.request as _urlreq2, urllib.error as _urlerr2, json as _json2
+        _tok_result = _gat()
+        if _tok_result:
+            _tok, _burl = _tok_result
+            try:
+                _req = _urlreq2.Request(
+                    f"https://datameshx.{_burl}/api/v1/workspaces",
+                    headers={"Authorization": f"Bearer {_tok}"},
+                )
+                with _urlreq2.urlopen(_req, timeout=5) as _r:
+                    _ws_data = _json2.loads(_r.read().decode())
+                _match = next(
+                    (w for w in _ws_data.get("workspaces", []) if w.get("name", "").lower() == resolved_workspace.lower()),
+                    None
+                )
+                if _match:
+                    resolved_workspace = _match["id"]
+                    if not workspace_name:
+                        workspace_name = _match.get("name", resolved_workspace)
+                    if not base_url:
+                        base_url = _burl
+            except Exception:
+                pass  # fall through to URL display with the name as-is
 
     dev_url = f"https://datameshx.jds-dev.internal.jambit.io/workspaces/{resolved_workspace}?tab=cli"
     prod_url = f"https://datameshx.jds.internal.jambit.io/workspaces/{resolved_workspace}?tab=cli"
 
-    click.echo(f"\nLogging in to workspace {click.style(workspace_name, fg='cyan', bold=True)}:\n")
+    _login_label = workspace_name or _env_shortcut or "platform"
+    click.echo(f"\nLogging in to {click.style(_login_label, fg='cyan', bold=True)}:\n")
+
+    if _env_shortcut and _env_base_url:
+        _target_base = _env_base_url
+        _target_url = (
+            f"https://datameshx.{_target_base}/workspaces/{resolved_workspace}?tab=cli"
+            if resolved_workspace
+            else f"https://datameshx.{_target_base}/cli"
+        )
+        click.echo(f"  {click.style(_target_url, fg='blue', underline=True)}\n")
+        try:
+            import webbrowser as _wb
+            _wb.open(_target_url)
+            click.secho("  Browser opened.", fg="green")
+        except Exception:
+            click.secho("  Could not open browser — open the URL manually.", fg="yellow")
+        _pasted = click.prompt("\nPaste your token").strip()
+        # Accept full "steve login --token stp_... --workspace ..." if pasted by mistake
+        if not _pasted.startswith("stp_"):
+            import re as _re_tok
+            _tok_match = _re_tok.search(r'(?:--token\s+)?(stp_\S+)', _pasted)
+            if _tok_match:
+                _pasted = _tok_match.group(1)
+        if not _pasted.startswith("stp_"):
+            click.secho("Token must start with 'stp_'.", fg="red", err=True)
+            raise SystemExit(1)
+        from steve_cli.auth import save_credentials as _sc2
+        _s3: str | None = None
+        try:
+            import urllib.request as _urlreq4, json as _json4
+            _cfg_req = _urlreq4.Request(
+                f"https://datameshx.{_target_base}/api/v1/cli/config",
+                headers={"Authorization": f"Bearer {_pasted}"},
+            )
+            with _urlreq4.urlopen(_cfg_req, timeout=5) as _cr:
+                _s3 = _json4.loads(_cr.read().decode()).get("s3Endpoint")
+        except Exception:
+            pass
+        _save_ws_id = resolved_workspace or "__platform__"
+        _save_ws_name = workspace_name or "platform"
+        _sc2(_save_ws_id, _pasted, base_url=_target_base, workspace_name=_save_ws_name, s3_endpoint=_s3)
+        click.secho("\nLogged in. Credentials saved to ~/.steve/credentials.json", fg="green")
+        return
+
     click.echo(f"  Dev:  {click.style(dev_url, fg='blue', underline=True)}")
     click.echo(f"  Prod: {click.style(prod_url, fg='blue', underline=True)}")
-    click.echo(f"\nOpen the URL, copy the token, then run:")
+    click.echo("\nOpen the URL, copy the token, then run:")
     click.echo(f"  {click.style('steve login --token stp_...', fg='green')}\n")
 
 
@@ -1600,6 +1683,493 @@ from steve_cli.ontology import ontology
 from steve_cli.vkg import vkg
 main.add_command(ontology)
 main.add_command(vkg)
+
+
+# ---------------------------------------------------------------------------
+# workspace commands
+# ---------------------------------------------------------------------------
+
+def _resolve_stage(stage_override=None):
+    """Return (stage_label, datameshx_url, token).
+
+    Priority: --stage flag > STEVE_STAGE env > config stage.current > first valid token.
+    Falls back to old behavior if no stage is configured, with an advisory tip.
+    """
+    from steve_cli.config import get_active_base_url, get_active_stage, get_value
+    from steve_cli.auth import get_token_for_base_url, get_any_valid_token
+
+    if stage_override:
+        url = get_value("stage", stage_override)
+        if not url:
+            raise click.ClickException(
+                f"Unknown stage '{stage_override}'. Run 'steve config ls stage' to see available stages."
+            )
+        base_url = url
+        label = stage_override
+    else:
+        base_url = get_active_base_url()
+        label = get_active_stage() or base_url
+
+    if base_url:
+        result = get_token_for_base_url(base_url)
+        if not result:
+            click.secho(
+                f"No valid credentials for stage '{label}'. Run: steve login {label}",
+                fg="red", err=True,
+            )
+            raise SystemExit(1)
+        token, _ = result
+    else:
+        result = get_any_valid_token()
+        if not result:
+            click.secho(
+                "No valid credentials found. Run: steve login dev",
+                fg="red", err=True,
+            )
+            raise SystemExit(1)
+        token, base_url = result
+        label = base_url
+        click.secho(
+            "Tip: set a default stage with 'steve config set defaults stage dev' to avoid ambiguity.",
+            fg="yellow", err=True,
+        )
+
+    return label, f"https://datameshx.{base_url}", token
+
+
+@main.group("workspace")
+def workspace_group():
+    """Manage workspaces: list existing workspaces or create new ones."""
+    pass
+
+
+@workspace_group.command("ls")
+@click.option("--stage", default=None, help="Stage to query (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_ls(stage):
+    """List all workspaces accessible with your credentials."""
+    import time as _time
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    import json as _json
+    from steve_cli.auth import load_credentials, _is_token_valid
+
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+    local_ws = load_credentials().get("workspaces", {})
+
+    try:
+        req = _urlreq.Request(
+            f"{datameshx_url}/api/v1/workspaces",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            data = _json.loads(resp.read().decode())
+    except _urlerr.HTTPError as e:
+        click.secho(f"Failed to list workspaces: HTTP {e.code} {e.reason}", fg="red", err=True)
+        raise SystemExit(1)
+    except Exception as e:
+        click.secho(f"Failed to list workspaces: {e}", fg="red", err=True)
+        raise SystemExit(1)
+
+    workspaces = data.get("workspaces", [])
+    if not workspaces:
+        click.echo("No workspaces found.")
+        return
+
+    click.echo(f"\n{'Name':<30} {'ID':<24} {'Owner':<35} {''}".rstrip())
+    click.echo("-" * 95)
+    for ws in workspaces:
+        ws_id = ws.get("id", "")
+        name = ws.get("name", "")
+        owner = ws.get("owner", "")
+        ws_entry = local_ws.get(ws_id)
+        if ws_entry:
+            ws_token = ws_entry.get("token", "")
+            if _is_token_valid(ws_token, ws_entry.get("expires_at")):
+                # Compute time-to-expiry from JWT payload if available
+                _status_label = "● logged in"
+                try:
+                    import base64 as _b64
+                    _parts = ws_token[4:].split(".")
+                    _payload = _json.loads(_b64.urlsafe_b64decode(_parts[1] + "=" * (-len(_parts[1]) % 4)))
+                    _secs = int(_payload.get("exp", 0)) - int(_time.time())
+                    if _secs > 0:
+                        _days = _secs // 86400
+                        _hrs = (_secs % 86400) // 3600
+                        _status_label = f"● expires in {_days}d {_hrs}h" if _days else f"● expires in {_hrs}h"
+                except Exception:
+                    pass
+                _status = click.style(_status_label, fg="green")
+            else:
+                _status = click.style("● expired", fg="red")
+        else:
+            _status = "○"
+        click.echo(f"{name:<30} {ws_id:<24} {owner:<35} {_status}")
+    click.echo()
+
+
+@workspace_group.command("templates")
+@click.option("--stage", default=None, help="Stage to query (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_templates(stage):
+    """List available workspace templates."""
+    import urllib.request as _urlreq
+    import urllib.parse as _urlparse
+    import json as _json
+
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    try:
+        params = _urlparse.urlencode({"input": _json.dumps({"json": None})})
+        req = _urlreq.Request(
+            f"{datameshx_url}/trpc/templates?{params}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            body = _json.loads(resp.read().decode())
+        templates = body.get("result", {}).get("data", {}).get("json", []) or []
+    except Exception as e:
+        click.secho(f"Failed to fetch templates: {e}", fg="red", err=True)
+        raise SystemExit(1)
+
+    if not templates:
+        click.secho("No templates available.", fg="yellow")
+        return
+
+    click.echo(f"{'ID':<36}  {'Name'}")
+    click.echo("-" * 60)
+    for t in templates:
+        tid = t.get("id", "")
+        tname = t.get("name", "")
+        click.echo(f"{tid:<36}  {tname}")
+
+
+def _resolve_workspace_id(datameshx_url: str, token: str, name_or_id: str) -> str:
+    """Return workspace UUID for a given name or UUID. Raises ClickException if not found."""
+    import re
+    import urllib.request as _urlreq
+    import json as _json
+
+    _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+    if _UUID_RE.match(name_or_id):
+        return name_or_id
+
+    req = _urlreq.Request(
+        f"{datameshx_url}/api/v1/workspaces",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with _urlreq.urlopen(req, timeout=10) as resp:
+        data = _json.loads(resp.read().decode())
+    matches = [w for w in data.get("workspaces", []) if w.get("name") == name_or_id]
+    if not matches:
+        raise click.ClickException(f"No workspace found with name '{name_or_id}'. Use 'steve workspace ls' to see available workspaces.")
+    if len(matches) > 1:
+        ids = ", ".join(w["id"] for w in matches)
+        raise click.ClickException(f"Multiple workspaces named '{name_or_id}': {ids}. Pass the UUID directly.")
+    return matches[0]["id"]
+
+
+def _trpc_mutation(datameshx_url: str, token: str, procedure: str, input_data: dict) -> dict:
+    """POST to a tRPC mutation endpoint and return the parsed result."""
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    import json as _json
+
+    payload = _json.dumps({"json": input_data}).encode()
+    req = _urlreq.Request(
+        f"{datameshx_url}/trpc/{procedure}",
+        data=payload,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with _urlreq.urlopen(req, timeout=30) as resp:
+            return _json.loads(resp.read().decode())
+    except _urlerr.HTTPError as e:
+        body = e.read().decode()
+        try:
+            msg = _json.loads(body)[0].get("error", {}).get("message", body)
+        except Exception:
+            msg = body
+        raise click.ClickException(f"HTTP {e.code}: {msg}")
+
+
+@workspace_group.command("deactivate")
+@click.argument("workspace")
+@click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_deactivate(workspace: str, stage):
+    """Set a workspace to inactive (soft disable). You must be the owner.
+
+    WORKSPACE can be a workspace name or UUID.
+    """
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    ws_id = _resolve_workspace_id(datameshx_url, token, workspace)
+    _trpc_mutation(datameshx_url, token, "deactivateWorkspace", {"id": ws_id})
+    click.secho(f"Workspace {workspace!r} is now inactive.", fg="yellow")
+
+
+@workspace_group.command("reactivate")
+@click.argument("workspace")
+@click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_reactivate(workspace: str, stage):
+    """Reactivate an inactive workspace. You must be the owner.
+
+    WORKSPACE can be a workspace name or UUID.
+    """
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    ws_id = _resolve_workspace_id(datameshx_url, token, workspace)
+    _trpc_mutation(datameshx_url, token, "reactivateWorkspace", {"id": ws_id})
+    click.secho(f"Workspace {workspace!r} is now active.", fg="green")
+
+
+@workspace_group.command("rm")
+@click.argument("workspace")
+@click.option("--force", is_flag=True, help="Skip confirmation prompt.")
+@click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_rm(workspace: str, force: bool, stage):
+    """Permanently delete a workspace. The workspace must be inactive first.
+
+    WORKSPACE can be a workspace name or UUID.
+    Use 'steve workspace deactivate <name|id>' before deleting.
+    """
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    ws_id = _resolve_workspace_id(datameshx_url, token, workspace)
+
+    if not force:
+        click.secho("This will permanently delete the workspace and all its data.", fg="red")
+        click.confirm(f"Delete workspace {workspace!r}?", abort=True)
+
+    _trpc_mutation(datameshx_url, token, "deleteWorkspace", {"id": ws_id})
+    click.secho(f"Workspace {workspace!r} deleted.", fg="red", bold=True)
+
+
+@workspace_group.command("create")
+@click.argument("name")
+@click.option("--description", default="", help="Workspace description")
+@click.option("--template", default=None, help="Template ID. Run 'steve workspace templates' to list available templates.")
+@click.option("--stage", default=None, help="Stage to create in (e.g. dev, prod). Overrides STEVE_STAGE.")
+def workspace_create(name: str, description: str, template: str | None, stage):
+    """Create a new workspace and stream provisioning progress."""
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    import urllib.parse as _urlparse
+    import json as _json
+    from steve_cli.auth import save_credentials
+
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    base_url = datameshx_url.removeprefix("https://datameshx.")
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    # Resolve template
+    template_id = template
+    if not template_id:
+        try:
+            params = _urlparse.urlencode({"input": _json.dumps({"json": None})})
+            req = _urlreq.Request(
+                f"{datameshx_url}/trpc/templates?{params}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with _urlreq.urlopen(req, timeout=10) as resp:
+                body = _json.loads(resp.read().decode())
+            templates = body.get("result", {}).get("data", {}).get("json", []) or []
+            if not templates:
+                click.secho("No templates available. Use --template to specify one.", fg="red", err=True)
+                raise SystemExit(1)
+            if len(templates) == 1:
+                template_id = templates[0]["id"]
+                click.echo(f"Using template: {templates[0].get('name', template_id)}")
+            else:
+                import questionary as _q
+                template_id = _q.select(
+                    "Select a template:",
+                    choices=[{"name": t.get("name", t["id"]), "value": t["id"]} for t in templates],
+                ).ask()
+                if not template_id:
+                    raise SystemExit(0)
+        except (SystemExit, KeyboardInterrupt):
+            raise
+        except Exception as e:
+            click.secho(f"Could not fetch templates: {e}", fg="yellow", err=True)
+            click.secho("Use --template <id> to specify one manually.", fg="yellow", err=True)
+            raise SystemExit(1)
+
+    click.echo(f"Creating workspace {click.style(name, fg='cyan', bold=True)}...")
+
+    input_data = {"name": name, "templateId": template_id}
+    if description:
+        input_data["description"] = description
+    params = _urlparse.urlencode({"input": _json.dumps({"json": input_data})})
+    url = f"{datameshx_url}/trpc/createWorkspaceStream?{params}"
+
+    req = _urlreq.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"})
+    try:
+        resp = _urlreq.urlopen(req, timeout=600)
+    except _urlerr.HTTPError as e:
+        click.secho(f"Failed to start provisioning: HTTP {e.code} {e.reason}", fg="red", err=True)
+        raise SystemExit(1)
+    except Exception as e:
+        click.secho(f"Connection failed: {e}", fg="red", err=True)
+        raise SystemExit(1)
+
+    workspace_id = None
+    workspace_name = name
+    event_type = None
+
+    with resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+            if not line:
+                event_type = None
+                continue
+            if line.startswith("event: "):
+                event_type = line[7:]
+                continue
+            if not line.startswith("data: ") or event_type is not None:
+                event_type = None
+                continue
+
+            # Regular data chunk (no event: type = actual subscription yield value)
+            event_type = None
+            try:
+                payload = _json.loads(line[6:])
+                update = payload.get("json", payload) if isinstance(payload, dict) else {}
+            except Exception:
+                continue
+
+            step = update.get("step", "")
+            status = update.get("status", "")
+            message = update.get("message", step)
+
+            if status == "completed":
+                click.secho(f"  ✓ {message}", fg="green")
+            elif status == "failed":
+                error_msg = update.get("error", message)
+                click.secho(f"  ✗ {error_msg}", fg="red", err=True)
+                click.secho("Workspace creation failed.", fg="red", err=True)
+                raise SystemExit(1)
+            elif status == "in_progress":
+                click.echo(f"  · {message}")
+
+            if update.get("workspace"):
+                ws = update["workspace"]
+                workspace_id = ws.get("id")
+                workspace_name = ws.get("name", name)
+
+    if not workspace_id:
+        click.secho("No workspace ID received from provisioning stream.", fg="red", err=True)
+        raise SystemExit(1)
+
+    click.secho(f"\n✓ Workspace {workspace_name} ({workspace_id}) created.", fg="green")
+
+    # Auto-create a workspace-scoped token so the user can start using the workspace immediately
+    try:
+        body = _json.dumps({
+            "name": f"CLI - {workspace_name}",
+            "scopes": [f"workspace:{workspace_id}"],
+            "expiresInHours": 168,
+        }).encode()
+        req = _urlreq.Request(
+            f"{datameshx_url}/api/v1/principals",
+            data=body,
+            method="POST",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with _urlreq.urlopen(req, timeout=10) as resp_p:
+            principal = _json.loads(resp_p.read().decode())
+        new_token = principal.get("token")
+        s3_endpoint = principal.get("s3Endpoint")
+        if new_token:
+            expires_at = principal.get("expiresAt")
+            save_credentials(workspace_id, new_token, base_url=base_url, workspace_name=workspace_name,
+                             expires_at=expires_at, s3_endpoint=s3_endpoint)
+            click.secho("✓ Credentials saved — run: steve status", fg="green")
+        else:
+            click.secho(f"Token not in response. Run: steve login --workspace {workspace_id} --token stp_...", fg="yellow")
+    except Exception as e:
+        click.secho(f"Could not auto-save credentials: {e}", fg="yellow", err=True)
+        click.secho(f"Run: steve login --workspace {workspace_id} --token stp_...", fg="yellow", err=True)
+
+
+@main.group("config")
+def config_group():
+    """Manage steve CLI configuration (stages, defaults, etc.)."""
+
+
+@config_group.command("set")
+@click.argument("section")
+@click.argument("key")
+@click.argument("value")
+def config_set(section: str, key: str, value: str):
+    """Set a config value.
+
+    Example: steve config set stage staging jds-staging.example.com
+    """
+    from steve_cli.config import set_value as _set_value
+    _set_value(section, key, value)
+    click.secho(f"[{section}] {key} = {value}", fg="green")
+
+
+@config_group.command("get")
+@click.argument("section")
+@click.argument("key")
+def config_get(section: str, key: str):
+    """Get a single config value."""
+    from steve_cli.config import get_value as _get_value
+    val = _get_value(section, key)
+    if val is None:
+        click.secho(f"Not set: [{section}] {key}", fg="yellow", err=True)
+        raise SystemExit(1)
+    click.echo(val)
+
+
+@config_group.command("rm")
+@click.argument("section")
+@click.argument("key")
+def config_rm(section: str, key: str):
+    """Remove a user-defined config value (built-in values cannot be removed)."""
+    from steve_cli.config import remove_value as _remove_value
+    try:
+        _remove_value(section, key)
+        click.secho(f"Removed [{section}] {key}", fg="green")
+    except ValueError as e:
+        click.secho(str(e), fg="red", err=True)
+        raise SystemExit(1)
+    except KeyError as e:
+        click.secho(f"Not found: {e}", fg="yellow", err=True)
+        raise SystemExit(1)
+
+
+@config_group.command("ls")
+@click.argument("section", required=False, default=None)
+def config_ls(section: str | None):
+    """List config values for a section, or all sections."""
+    from steve_cli.config import get_section as _get_section, load_config as _load_config, BUILTIN_SECTIONS as _BUILTIN_SECTIONS
+
+    if section:
+        entries = _get_section(section)
+        if not entries:
+            click.echo(f"No values in [{section}]")
+            return
+        name_w = max(len(k) for k in entries) + 2
+        val_w = max(len(v) for v, _ in entries.values()) + 2
+        click.echo(f"{'NAME':<{name_w}}{'VALUE':<{val_w}}SOURCE")
+        for k, (v, src) in sorted(entries.items()):
+            src_label = click.style("built-in", fg="bright_black") if src == "built-in" else click.style("config", fg="cyan")
+            click.echo(f"{k:<{name_w}}{v:<{val_w}}{src_label}")
+    else:
+        all_sections = set(_BUILTIN_SECTIONS) | set(_load_config().keys())
+        for sec in sorted(all_sections):
+            entries = _get_section(sec)
+            click.secho(f"[{sec}]", fg="yellow", bold=True)
+            for k, (v, src) in sorted(entries.items()):
+                suffix = click.style("  (built-in)", fg="bright_black") if src == "built-in" else ""
+                click.echo(f"  {k:<20}{v}{suffix}")
 
 
 if __name__ == '__main__':
