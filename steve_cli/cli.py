@@ -1721,10 +1721,39 @@ def upgrade():
     sys.exit(sync.returncode)
 
 
+@main.command("completions")
+@click.argument("shell", required=False, type=click.Choice(["bash", "zsh", "fish"]), default=None)
+def completions(shell: str | None):
+    """Print the shell completion setup command.
+
+    Pipe to your shell's eval or source it once, then add it to your profile.
+
+    \b
+    Examples:
+      eval "$(steve completions bash)"
+      eval "$(steve completions zsh)"
+      steve completions fish | source
+    """
+    if not shell:
+        import os as _os
+        shell = _os.environ.get("SHELL", "").split("/")[-1]
+        if shell not in ("bash", "zsh", "fish"):
+            raise click.ClickException(
+                "Could not detect shell. Pass it explicitly: steve completions [bash|zsh|fish]"
+            )
+    click.echo(f'eval "$(_STEVE_COMPLETE={shell}_source steve)"')
+
+
 from steve_cli.ontology import ontology
 from steve_cli.vkg import vkg
 main.add_command(ontology)
 main.add_command(vkg)
+
+# Short aliases — registered after all groups are defined
+def _register_aliases():
+    main.add_command(workspace_group, name="ws")
+    main.add_command(ontology,        name="o")
+    main.add_command(policies,        name="p")
 
 
 # ---------------------------------------------------------------------------
@@ -2157,6 +2186,151 @@ def workspace_create(name: str, description: str, template: str | None, stage, s
         click.secho(f"Run: steve login --workspace {workspace_id} --token stp_...", fg="yellow", err=True)
 
 
+@workspace_group.command("clone")
+@click.argument("name", required=False, default=None, metavar="[NAME]")
+@click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
+@click.option("--dir", "target_dir", default=None, help="Directory to clone into (default: repo name).")
+@click.option("--dry-run", is_flag=True, help="Print commands without executing them.")
+def workspace_clone(name: str | None, stage, target_dir: str | None, dry_run: bool):
+    """Clone a workspace git repo and register the age key for SOPS locally.
+
+    You are added as a git collaborator automatically — no SSH key setup needed.
+    This command fetches the workspace age private key and appends it to
+    ~/.config/sops/age/keys.txt so that `steve setup env` / sops can decrypt secrets.
+
+    NAME can be a workspace name or UUID. If omitted, an interactive selection list is shown.
+    """
+    import datetime as _dt
+    import json as _json
+    import pathlib as _pathlib
+    import subprocess as _subprocess
+    import urllib.parse as _urlparse
+    import urllib.request as _urlreq
+
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+
+    # --- 1. Fetch workspace list ---
+    try:
+        req = _urlreq.Request(
+            f"{datameshx_url}/api/v1/workspaces",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            data = _json.loads(resp.read().decode())
+    except Exception as e:
+        raise click.ClickException(f"Could not fetch workspaces: {e}")
+
+    workspaces = data.get("workspaces", [])
+    if not workspaces:
+        raise click.ClickException("No workspaces found.")
+
+    # --- 2. Select workspace ---
+    ws = None
+    if name:
+        matches = [w for w in workspaces if w.get("id") == name or w.get("name") == name]
+        if not matches:
+            raise click.ClickException(f"Workspace '{name}' not found.")
+        ws = matches[0]
+    else:
+        import questionary as _q
+        choice = _q.select(
+            "Select a workspace to clone:",
+            choices=[{"name": f"{w['name']} ({w['id'][:8]}…)", "value": w} for w in workspaces],
+        ).ask()
+        if not choice:
+            raise SystemExit(0)
+        ws = choice
+
+    ws_id   = ws["id"]
+    ws_name = ws["name"]
+
+    # --- 3. Extract git URL ---
+    git_resource = next((r for r in ws.get("resources", []) if r.get("type") == "git"), None)
+    if not git_resource:
+        raise click.ClickException(f"Workspace '{ws_name}' has no git repository.")
+    git_url   = git_resource["url"]
+    clone_dir = target_dir or git_url.rstrip("/").split("/")[-1].replace(".git", "")
+
+    # --- 4. Fetch age key via getWorkspaceSecrets tRPC ---
+    age_public_key = age_private_key = None
+    try:
+        params = _urlparse.urlencode({"input": _json.dumps({"json": {"id": ws_id}})})
+        req = _urlreq.Request(
+            f"{datameshx_url}/trpc/getWorkspaceSecrets?{params}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            secrets = _json.loads(resp.read().decode())
+        age = secrets.get("result", {}).get("data", {}).get("json", {}).get("age", {})
+        age_public_key  = age.get("publicKey")
+        age_private_key = age.get("privateKey")
+    except Exception as e:
+        click.secho(f"⚠  Could not fetch age key: {e}", fg="yellow", err=True)
+
+    age_keys_path = _pathlib.Path.home() / ".config" / "sops" / "age" / "keys.txt"
+    age_key_exists = (
+        bool(age_public_key)
+        and age_keys_path.exists()
+        and age_public_key in age_keys_path.read_text()
+    )
+
+    def _header(title: str):
+        click.secho(f"\n── {title}", fg="cyan", bold=True)
+
+    def _cmd(text: str):
+        click.secho(text, fg="bright_black")
+
+    def _ok(msg: str):
+        click.secho(f"  ✓ {msg}", fg="green")
+
+    def _skip(msg: str):
+        click.secho(f"  · {msg} (already set up, skipping)", fg="yellow")
+
+    # Step A: Age key
+    if age_public_key and age_private_key:
+        _header("Age key (SOPS)")
+        timestamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        age_entry = (
+            f"# created: {timestamp} stage: {stage_label} workspace: {ws_name}\n"
+            f"# public key: {age_public_key}\n"
+            f"{age_private_key}\n"
+        )
+        if dry_run:
+            _cmd("mkdir -p ~/.config/sops/age")
+            _cmd(f"cat >> ~/.config/sops/age/keys.txt << 'EOF'\n{age_entry.strip()}\nEOF")
+        else:
+            if age_key_exists:
+                _skip("Age key already in ~/.config/sops/age/keys.txt")
+            else:
+                age_keys_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(age_keys_path, "a") as f:
+                    f.write(age_entry)
+                _ok(f"Age key appended to {age_keys_path}")
+    else:
+        click.secho("  ⚠  Age key not available for this workspace.", fg="yellow")
+
+    # Step B: Git clone
+    _header("Git clone")
+    clone_cmd = ["git", "clone", git_url]
+    if target_dir:
+        clone_cmd.append(target_dir)
+    clone_cmd_str = " ".join(clone_cmd)
+    if dry_run:
+        _cmd(clone_cmd_str)
+    else:
+        click.echo(f"  $ {clone_cmd_str}")
+        result = _subprocess.run(clone_cmd)
+        if result.returncode != 0:
+            raise click.ClickException("git clone failed.")
+        _ok(f"Cloned into {clone_dir}/")
+
+    if dry_run:
+        click.secho("\n(dry run — no changes made)", fg="yellow")
+    else:
+        click.secho(f"\n✓ Done. cd {clone_dir}", fg="green", bold=True)
+
+
 @main.group("config")
 def config_group():
     """Manage steve CLI configuration (stages, defaults, etc.)."""
@@ -2232,6 +2406,8 @@ def config_ls(section: str | None):
                 suffix = click.style("  (built-in)", fg="bright_black") if src == "built-in" else ""
                 click.echo(f"  {k:<20}{v}{suffix}")
 
+
+_register_aliases()
 
 if __name__ == '__main__':
     main()

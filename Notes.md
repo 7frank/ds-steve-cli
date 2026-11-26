@@ -15,3 +15,6 @@
 
   uv cache clean && uv sync
 
+
+
+uv tool install --force /home/frank/Projects/7frank/tilt-ts-4/apps/example-hehnke/packages/steve-cli
