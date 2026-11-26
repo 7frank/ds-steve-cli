@@ -1326,9 +1326,11 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
     # If the workspace identifier looks like a name (not a UUID), try to resolve it via the API
     import re as _re
     _uuid_pattern = _re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', _re.I)
+    _resolved_via_api = False
+    _resolved_base_url: str | None = None
     if resolved_workspace and not _uuid_pattern.match(resolved_workspace):
         from steve_cli.auth import get_any_valid_token as _gat
-        import urllib.request as _urlreq2, urllib.error as _urlerr2, json as _json2
+        import urllib.request as _urlreq2, json as _json2
         _tok_result = _gat()
         if _tok_result:
             _tok, _burl = _tok_result
@@ -1349,6 +1351,8 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
                         workspace_name = _match.get("name", resolved_workspace)
                     if not base_url:
                         base_url = _burl
+                    _resolved_via_api = True
+                    _resolved_base_url = _burl
             except Exception:
                 pass  # fall through to URL display with the name as-is
 
@@ -1357,6 +1361,44 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
 
     _login_label = workspace_name or _env_shortcut or "platform"
     click.echo(f"\nLogging in to {click.style(_login_label, fg='cyan', bold=True)}:\n")
+
+    if _resolved_via_api and _resolved_base_url:
+        # Workspace name was resolved to a UUID — use the same interactive browser+paste flow
+        # as the stage shortcut path, targeting the stage that resolved the name.
+        _target_base = _resolved_base_url
+        _target_url = f"https://datameshx.{_target_base}/workspaces/{resolved_workspace}?tab=cli"
+        click.echo(f"  {click.style(_target_url, fg='blue', underline=True)}\n")
+        try:
+            import webbrowser as _wb
+            _wb.open(_target_url)
+            click.secho("  Browser opened.", fg="green")
+        except Exception:
+            click.secho("  Could not open browser — open the URL manually.", fg="yellow")
+        _pasted = click.prompt("\nPaste your token").strip()
+        if not _pasted.startswith("stp_"):
+            import re as _re_tok
+            _tok_match = _re_tok.search(r'(?:--token\s+)?(stp_\S+)', _pasted)
+            if _tok_match:
+                _pasted = _tok_match.group(1)
+        if not _pasted.startswith("stp_"):
+            click.secho("Token must start with 'stp_'.", fg="red", err=True)
+            raise SystemExit(1)
+        from steve_cli.auth import save_credentials as _sc2
+        _s3: str | None = None
+        try:
+            import urllib.request as _urlreq4, json as _json4
+            _cfg_req = _urlreq4.Request(
+                f"https://datameshx.{_target_base}/api/v1/cli/config",
+                headers={"Authorization": f"Bearer {_pasted}"},
+            )
+            with _urlreq4.urlopen(_cfg_req, timeout=5) as _cr:
+                _s3 = _json4.loads(_cr.read().decode()).get("s3Endpoint")
+        except Exception:
+            pass
+        _sc2(resolved_workspace, _pasted, base_url=_target_base,
+             workspace_name=workspace_name, s3_endpoint=_s3)
+        click.secho("\nLogged in. Credentials saved to ~/.steve/credentials.json", fg="green")
+        return
 
     if _env_shortcut and _env_base_url:
         _target_base = _env_base_url
