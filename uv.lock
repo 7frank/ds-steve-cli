@@ -3674,7 +3674,7 @@ wheels = [
 
 [[package]]
 name = "steve-cli"
-version = "2.0.2"
+version = "2.0.3"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -3683,6 +3683,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "questionary" },
     { name = "rdflib" },
+    { name = "requests" },
 ]
 
 [package.optional-dependencies]
@@ -3781,6 +3782,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "questionary", specifier = ">=2.0.0" },
     { name = "rdflib", specifier = ">=6.0" },
+    { name = "requests", specifier = ">=2.31.0" },
     { name = "requests", marker = "extra == 'trino'", specifier = ">=2.31.0" },
     { name = "s3fs", marker = "extra == 'trino'", specifier = ">=2024.1.0" },
     { name = "trino", marker = "extra == 'trino'", specifier = ">=0.330" },
