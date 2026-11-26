@@ -1939,7 +1939,8 @@ def _trpc_mutation(datameshx_url: str, token: str, procedure: str, input_data: d
 @workspace_group.command("deactivate")
 @click.argument("workspace")
 @click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
-def workspace_deactivate(workspace: str, stage):
+@click.option("--ignore-not-found", is_flag=True, help="Exit 0 silently if the workspace does not exist.")
+def workspace_deactivate(workspace: str, stage, ignore_not_found: bool):
     """Set a workspace to inactive (soft disable). You must be the owner.
 
     WORKSPACE can be a workspace name or UUID.
@@ -1948,7 +1949,12 @@ def workspace_deactivate(workspace: str, stage):
     click.secho(f"[{stage_label}]", fg="cyan", err=True)
 
     ws_id = _resolve_workspace_id(datameshx_url, token, workspace)
-    _trpc_mutation(datameshx_url, token, "deactivateWorkspace", {"id": ws_id})
+    try:
+        _trpc_mutation(datameshx_url, token, "deactivateWorkspace", {"id": ws_id})
+    except click.ClickException as e:
+        if ignore_not_found and "404" in str(e):
+            return
+        raise
     click.secho(f"Workspace {workspace!r} is now inactive.", fg="yellow")
 
 
@@ -1972,7 +1978,8 @@ def workspace_reactivate(workspace: str, stage):
 @click.argument("workspace")
 @click.option("--force", is_flag=True, help="Skip confirmation prompt.")
 @click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Overrides STEVE_STAGE.")
-def workspace_rm(workspace: str, force: bool, stage):
+@click.option("--ignore-not-found", is_flag=True, help="Exit 0 silently if the workspace does not exist.")
+def workspace_rm(workspace: str, force: bool, stage, ignore_not_found: bool):
     """Permanently delete a workspace. The workspace must be inactive first.
 
     WORKSPACE can be a workspace name or UUID.
@@ -1987,7 +1994,12 @@ def workspace_rm(workspace: str, force: bool, stage):
         click.secho("This will permanently delete the workspace and all its data.", fg="red")
         click.confirm(f"Delete workspace {workspace!r}?", abort=True)
 
-    _trpc_mutation(datameshx_url, token, "deleteWorkspace", {"id": ws_id})
+    try:
+        _trpc_mutation(datameshx_url, token, "deleteWorkspace", {"id": ws_id})
+    except click.ClickException as e:
+        if ignore_not_found and "404" in str(e):
+            return
+        raise
     click.secho(f"Workspace {workspace!r} deleted.", fg="red", bold=True)
 
 
@@ -1996,7 +2008,8 @@ def workspace_rm(workspace: str, force: bool, stage):
 @click.option("--description", default="", help="Workspace description")
 @click.option("--template", default=None, help="Template ID. Run 'steve workspace templates' to list available templates.")
 @click.option("--stage", default=None, help="Stage to create in (e.g. dev, prod). Overrides STEVE_STAGE.")
-def workspace_create(name: str, description: str, template: str | None, stage):
+@click.option("--skip-if-exists", is_flag=True, help="Exit 0 silently if a workspace with this name already exists.")
+def workspace_create(name: str, description: str, template: str | None, stage, skip_if_exists: bool):
     """Create a new workspace and stream provisioning progress."""
     import urllib.request as _urlreq
     import urllib.error as _urlerr
@@ -2053,6 +2066,9 @@ def workspace_create(name: str, description: str, template: str | None, stage):
     try:
         resp = _urlreq.urlopen(req, timeout=600)
     except _urlerr.HTTPError as e:
+        if skip_if_exists and e.code == 409:
+            click.secho(f"Workspace '{name}' already exists, skipping.", fg="yellow")
+            return
         click.secho(f"Failed to start provisioning: HTTP {e.code} {e.reason}", fg="red", err=True)
         raise SystemExit(1)
     except Exception as e:
@@ -2092,6 +2108,9 @@ def workspace_create(name: str, description: str, template: str | None, stage):
                 click.secho(f"  ✓ {message}", fg="green")
             elif status == "failed":
                 error_msg = update.get("error", message)
+                if skip_if_exists and ("already" in error_msg.lower() or "exist" in error_msg.lower()):
+                    click.secho(f"Workspace '{name}' already exists, skipping.", fg="yellow")
+                    return
                 click.secho(f"  ✗ {error_msg}", fg="red", err=True)
                 click.secho("Workspace creation failed.", fg="red", err=True)
                 raise SystemExit(1)
