@@ -1839,21 +1839,35 @@ def import_cmd(
             click.secho(f"No files matched: {pattern!r}", fg="red", err=True)
             sys.exit(1)
 
-    # Multi-file validation
+    # Multi-file: always import each file into its own table independently.
     if len(files) > 1:
-        exts = {f.suffix.lower() for f in files}
-        if len(exts) > 1:
+        if table:
             click.secho(
-                f"All matched files must share the same extension. Found: {', '.join(sorted(exts))}",
+                "--table is only valid for a single file. With a glob, each file gets its own table name from the filename stem.",
                 fg="red", err=True,
             )
             sys.exit(1)
-        if not table:
-            click.secho(
-                f"--table is required when multiple files match ({len(files)} files matched).",
-                fg="red", err=True,
-            )
-            sys.exit(1)
+        _ctx = click.get_current_context()
+        _any_failed = False
+        for _f in files:
+            try:
+                _ctx.invoke(
+                    import_cmd,
+                    pattern=str(_f),
+                    table=None,
+                    tier=tier,
+                    sheet=sheet,
+                    workspace_name=None,  # already resolved in os.environ
+                    do_append=do_append,
+                    force=force,
+                    dry_run=dry_run,
+                    env_file=(),
+                    remote_lock=remote_lock,
+                )
+            except SystemExit as _e:
+                if _e.code != 0:
+                    _any_failed = True
+        sys.exit(1 if _any_failed else 0)
 
     # Derive table name from stem if not given
     table_name = table or re.sub(r"[^a-z0-9]+", "_", files[0].stem.lower()).strip("_")
@@ -1880,7 +1894,7 @@ def import_cmd(
             lock_data = {}
 
     stored = lock_data.get(lock_key, {})
-    mode = "append"
+    mode = "append" if do_append else "replace"
 
     if not do_append and not force:
         if stored and all(stored.get(p) == h for p, h in file_hashes.items()):
@@ -1889,11 +1903,6 @@ def import_cmd(
                 fg="green",
             )
             sys.exit(0)
-        elif stored:
-            mode = "replace"
-    elif force:
-        mode = "replace"
-    # do_append: keep mode="append"
 
     # Read each file into an Arrow table
     try:
