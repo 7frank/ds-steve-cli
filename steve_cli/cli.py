@@ -1749,6 +1749,270 @@ from steve_cli.vkg import vkg
 main.add_command(ontology)
 main.add_command(vkg)
 
+
+# ---------------------------------------------------------------------------
+# steve import
+# ---------------------------------------------------------------------------
+
+def _import_sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@main.command("import")
+@click.argument("pattern", metavar="FILE_OR_GLOB")
+@click.option("--table", "-t", default=None, help="Table name (default: filename stem)")
+@click.option("--tier", default="bronze", type=click.Choice(["bronze", "silver", "gold"]),
+              show_default=True, help="Storage tier")
+@click.option("--sheet", default=None,
+              help="Sheet name or 0-based index for Excel files (default: first sheet)")
+@click.option("--workspace", "-w", "workspace_name", default=None,
+              help="Workspace name. Reads token from ~/.steve/credentials.json. Overrides WORKSPACE_ID from .env.")
+@click.option("--append", "do_append", is_flag=True, default=False,
+              help="Append rows regardless of lock file hash check")
+@click.option("--force", is_flag=True, default=False,
+              help="Skip hash check and replace table unconditionally")
+@click.option("--dry-run", is_flag=True, default=False,
+              help="Print inferred schema and target path without writing")
+@click.option("--env-file", "-e", type=click.Path(path_type=Path), multiple=True,
+              help="Path to .env file(s). Defaults to .env and .workspaces.env")
+@click.option("--remote-lock", is_flag=True, default=False,
+              help="Store the import lock file in S3 (shared across machines) instead of locally. Required for cron jobs.")
+def import_cmd(
+    pattern: str, table: str | None, tier: str, sheet: str | None,
+    workspace_name: str | None, do_append: bool, force: bool, dry_run: bool,
+    env_file: tuple, remote_lock: bool,
+):
+    """Import a local file into an Iceberg table.
+
+    Reads CSV, Excel (xlsx/xls), Parquet, JSON/JSONL and registers the data
+    as an Iceberg table via Lakekeeper. Supports glob patterns:
+
+      steve import 'exports/**/*.csv'
+
+    Hash-based idempotency via .steve-imports.lock: re-importing an unchanged
+    file is a no-op. Use --force to replace regardless, or --append to add rows.
+    """
+    import json as _json
+    import re
+    import tempfile
+
+    cwd = Path.cwd()
+    _env_files = [Path(f) for f in env_file] if env_file else [cwd / ".env", cwd / ".workspaces.env"]
+    for ef in _env_files:
+        load_dotenv(ef)
+
+    # Resolve --workspace flag → set WORKSPACE_ID/WORKSPACE_NAME env vars
+    if workspace_name:
+        from steve_cli.auth import load_credentials as _load_creds
+        _creds = _load_creds()
+        _ws_id: str | None = None
+        _ws_entry: dict = {}
+        for _id, _entry in _creds.get("workspaces", {}).items():
+            if _entry.get("workspace_name", "").lower() == workspace_name.lower():
+                _ws_id = _id
+                _ws_entry = _entry
+                break
+        if not _ws_id:
+            click.secho(
+                f"Workspace '{workspace_name}' not found in ~/.steve/credentials.json.\n"
+                f"Run: steve login {workspace_name}",
+                fg="red", err=True,
+            )
+            sys.exit(1)
+        os.environ["WORKSPACE_ID"] = _ws_id
+        os.environ["WORKSPACE_NAME"] = _ws_entry.get("workspace_name", workspace_name)
+        if _ws_entry.get("s3_endpoint"):
+            os.environ.setdefault("S3_ENDPOINT", _ws_entry["s3_endpoint"])
+
+    # Expand glob → list of Path objects
+    _candidate = Path(pattern)
+    if _candidate.is_file():
+        files = [_candidate]
+    else:
+        files = sorted(Path(".").glob(pattern))
+        if not files:
+            click.secho(f"No files matched: {pattern!r}", fg="red", err=True)
+            sys.exit(1)
+
+    # Multi-file validation
+    if len(files) > 1:
+        exts = {f.suffix.lower() for f in files}
+        if len(exts) > 1:
+            click.secho(
+                f"All matched files must share the same extension. Found: {', '.join(sorted(exts))}",
+                fg="red", err=True,
+            )
+            sys.exit(1)
+        if not table:
+            click.secho(
+                f"--table is required when multiple files match ({len(files)} files matched).",
+                fg="red", err=True,
+            )
+            sys.exit(1)
+
+    # Derive table name from stem if not given
+    table_name = table or re.sub(r"[^a-z0-9]+", "_", files[0].stem.lower()).strip("_")
+
+    # Compute file hashes for idempotency
+    file_hashes = {str(f): _import_sha256(f) for f in files}
+
+    # Load lock file (local or S3-backed)
+    lock_file = cwd / ".steve-imports.lock"
+    _ws_key = os.getenv("WORKSPACE_NAME") or os.getenv("WORKSPACE_ID") or "default"
+    lock_key = f"{_ws_key}:{table_name}"
+    lock_data: dict = {}
+    if remote_lock:
+        try:
+            from steve_cli.storage.s3 import S3Storage as _S3Lock
+            _s3_lock = _S3Lock(tier=tier)
+            lock_data = _json.loads(_s3_lock.get_bytes(".steve-imports.lock"))
+        except Exception:
+            lock_data = {}
+    elif lock_file.exists():
+        try:
+            lock_data = _json.loads(lock_file.read_text())
+        except Exception:
+            lock_data = {}
+
+    stored = lock_data.get(lock_key, {})
+    mode = "append"
+
+    if not do_append and not force:
+        if stored and all(stored.get(p) == h for p, h in file_hashes.items()):
+            click.secho(
+                f"✓ {table_name} already up to date (hash unchanged). Use --force to reimport.",
+                fg="green",
+            )
+            sys.exit(0)
+        elif stored:
+            mode = "replace"
+    elif force:
+        mode = "replace"
+    # do_append: keep mode="append"
+
+    # Read each file into an Arrow table
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        click.secho("pyarrow is required. Install: uv add pyarrow", fg="red", err=True)
+        sys.exit(1)
+
+    def _read_arrow(path: Path) -> "pa.Table":
+        _sfx = path.suffix.lower()
+        if _sfx == ".parquet":
+            return pq.read_table(str(path))
+        try:
+            import pandas as pd
+        except ImportError:
+            click.secho(
+                "pandas is required for this format. Install: uv add 'steve-cli[pandas]'",
+                fg="red", err=True,
+            )
+            sys.exit(1)
+        if _sfx in (".xlsx", ".xls"):
+            try:
+                _sheet_arg = int(sheet) if sheet and str(sheet).isdigit() else (sheet or 0)
+                df = pd.read_excel(str(path), sheet_name=_sheet_arg, engine="openpyxl")
+            except ImportError:
+                click.secho("openpyxl is required for Excel. Install: uv add openpyxl", fg="red", err=True)
+                sys.exit(1)
+        elif _sfx in (".json", ".jsonl"):
+            try:
+                df = pd.read_json(str(path), lines=True)
+            except ValueError:
+                df = pd.read_json(str(path))
+        else:
+            df = pd.read_csv(str(path))
+        df.columns = [
+            re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_")
+            for c in df.columns
+        ]
+        return pa.Table.from_pandas(df, preserve_index=False)
+
+    arrow_tables = [_read_arrow(f) for f in files]
+
+    if len(arrow_tables) > 1:
+        base_schema = arrow_tables[0].schema
+        for i, _tbl in enumerate(arrow_tables[1:], 1):
+            if _tbl.schema != base_schema:
+                diff = set(base_schema.names) ^ set(_tbl.schema.names)
+                click.secho(
+                    f"Schema mismatch between {files[0].name} and {files[i].name}. "
+                    f"Differing columns: {', '.join(sorted(diff)) or '(types differ)'}",
+                    fg="red", err=True,
+                )
+                sys.exit(1)
+        arrow_table = pa.concat_tables(arrow_tables)
+    else:
+        arrow_table = arrow_tables[0]
+
+    # Dry run
+    if dry_run:
+        from steve_cli.storage.trino import TrinoStorage as _TS
+        _ts = _TS(tier=tier)
+        click.echo(f"\nDry run — nothing will be written.\n")
+        click.echo(f"  Table  : {_ts.catalog}.{_ts.schema}.{table_name}")
+        click.echo(f"  Tier   : {tier}")
+        click.echo(f"  Mode   : {mode}")
+        click.echo(f"  Rows   : {len(arrow_table)}")
+        click.echo(f"  Files  : {', '.join(str(f) for f in files)}")
+        click.echo(f"\nSchema:")
+        for _field in arrow_table.schema:
+            click.echo(f"  {_field.name:32s} {_field.type}")
+        click.echo()
+        sys.exit(0)
+
+    # Write to temp Parquet then upload via put_file (streams via multipart upload)
+    with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as _tmp:
+        _tmp_path = _tmp.name
+    try:
+        pq.write_table(arrow_table, _tmp_path)
+
+        _label = f"{len(files)} file(s)" if len(files) > 1 else files[0].name
+        click.echo(f"Importing {_label} → {tier}/{table_name} ({len(arrow_table)} rows, mode={mode})...")
+
+        try:
+            from steve_cli.storage.trino import TrinoStorage
+            _storage = TrinoStorage(tier=tier)
+            _storage.put_file(_tmp_path, table_name, mode=mode)
+        except OSError as e:
+            click.secho(f"✗ Import failed: {e}", fg="red", err=True)
+            sys.exit(1)
+    finally:
+        Path(_tmp_path).unlink(missing_ok=True)
+
+    # Lineage (best-effort)
+    try:
+        from steve_cli.lineage.collector import make_session as _ms
+        _lsession = _ms(
+            namespace=os.getenv("WORKSPACE_NAME", "unknown"),
+            job_name=f"import.{table_name}",
+            provider=None,
+            enabled=True,
+        )
+        _lsession.start()
+        _lsession.complete()
+    except Exception:
+        pass
+
+    # Persist hashes to lock file (local or S3-backed)
+    lock_data[lock_key] = file_hashes
+    try:
+        if remote_lock:
+            _s3_lock.put_bytes(_json.dumps(lock_data, indent=2).encode(), ".steve-imports.lock")
+        else:
+            lock_file.write_text(_json.dumps(lock_data, indent=2))
+    except Exception:
+        pass
+
+    click.secho(f"✓ Imported {len(arrow_table)} rows → {tier}/{table_name}", fg="green")
+
 # Short aliases — registered after all groups are defined
 def _register_aliases():
     main.add_command(workspace_group, name="ws")
