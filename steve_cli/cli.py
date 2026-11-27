@@ -2032,6 +2032,74 @@ def workspace_rm(workspace: str, force: bool, stage, ignore_not_found: bool):
     click.secho(f"Workspace {workspace!r} deleted.", fg="red", bold=True)
 
 
+def _find_workspace_by_name(datameshx_url: str, token: str, name: str) -> dict:
+    """Fetch the workspace entry matching *name* from /api/v1/workspaces."""
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    import json as _json
+
+    req = _urlreq.Request(
+        f"{datameshx_url}/api/v1/workspaces",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            data = _json.loads(resp.read().decode())
+    except _urlerr.HTTPError as e:
+        raise click.ClickException(f"Failed to list workspaces: HTTP {e.code} {e.reason}")
+    ws = next((w for w in data.get("workspaces", []) if w.get("name") == name), None)
+    if not ws:
+        raise click.ClickException(f"Workspace {name!r} not found.")
+    return ws
+
+
+@workspace_group.group("label")
+def label_group():
+    """Add, remove, or list labels on a workspace."""
+
+
+@label_group.command("add")
+@click.argument("name")
+@click.argument("label")
+@click.option("--stage", default=None, help="Stage to target. Overrides STEVE_STAGE.")
+def label_add(name: str, label: str, stage):
+    """Add a label to a workspace (owner only)."""
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+    ws = _find_workspace_by_name(datameshx_url, token, name)
+    _trpc_mutation(datameshx_url, token, "addWorkspaceLabel", {"id": ws["id"], "label": label})
+    click.secho(f"✓ label {label!r} added to {name!r}", fg="green")
+
+
+@label_group.command("rm")
+@click.argument("name")
+@click.argument("label")
+@click.option("--stage", default=None, help="Stage to target. Overrides STEVE_STAGE.")
+def label_rm(name: str, label: str, stage):
+    """Remove a label from a workspace (owner only)."""
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+    ws = _find_workspace_by_name(datameshx_url, token, name)
+    _trpc_mutation(datameshx_url, token, "removeWorkspaceLabel", {"id": ws["id"], "label": label})
+    click.secho(f"✓ label {label!r} removed from {name!r}", fg="green")
+
+
+@label_group.command("ls")
+@click.argument("name")
+@click.option("--stage", default=None, help="Stage to target. Overrides STEVE_STAGE.")
+def label_ls(name: str, stage):
+    """List labels on a workspace."""
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}]", fg="cyan", err=True)
+    ws = _find_workspace_by_name(datameshx_url, token, name)
+    labels = ws.get("labels", [])
+    if labels:
+        for lbl in labels:
+            click.echo(lbl)
+    else:
+        click.echo("(no labels)")
+
+
 @workspace_group.command("create")
 @click.argument("name")
 @click.option("--description", default="", help="Workspace description")
