@@ -820,7 +820,7 @@ def _list_trino_tables(storage_kwargs: dict, label: str) -> tuple:
     return None, []
 
 
-@main.command("tables")
+@main.group("tables", invoke_without_command=True)
 @click.option('--env-file', '-e', type=click.Path(path_type=Path), multiple=True,
               help='Path to .env file(s). Can be specified multiple times. Defaults to .env and .workspaces.env')
 @click.option('--schema', '-s', default=None,
@@ -833,6 +833,8 @@ def _list_trino_tables(storage_kwargs: dict, label: str) -> tuple:
 @click.pass_context
 def tables(ctx: click.Context, env_file: tuple, schema: str | None, table: str | None, output: str):
     """List Iceberg tables via Trino and view their contents."""
+    if ctx.invoked_subcommand is not None:
+        return
     cwd = Path.cwd()
     env_files = [Path(f) for f in env_file] if env_file else [cwd / ".env", cwd / ".workspaces.env"]
     for ef in env_files:
@@ -944,6 +946,27 @@ def tables(ctx: click.Context, env_file: tuple, schema: str | None, table: str |
                     click.echo('  '.join(str(row.get(c, '')).ljust(w) for c, w in zip(cols, widths)))
     except Exception as e:
         click.secho(f"❌ Could not open table: {e}", fg="red", err=True)
+
+
+@tables.command("ls")
+@click.option("--tier", default="bronze", type=click.Choice(["bronze", "silver", "gold"]), show_default=True)
+@click.option("--schema", "schema_override", default=None, help="Trino schema (default: current git branch)")
+def tables_ls(tier: str, schema_override: str | None):
+    """List table names in a tier, one per line."""
+    _cwd = Path.cwd()
+    for _ef in [".env", ".workspaces.env"]:
+        load_dotenv(_cwd / _ef)
+    from steve_cli.storage.branch import get_branch_prefix
+    from steve_cli.storage.trino import TrinoStorage
+
+    storage = TrinoStorage(tier=tier)
+    table_names = storage.list()
+    if not table_names:
+        schema = schema_override or get_branch_prefix()
+        click.echo(f"No tables found in {storage.catalog}.{schema}.")
+        return
+    for t in sorted(table_names):
+        click.echo(t)
 
 
 @main.group()
@@ -2746,6 +2769,61 @@ def config_ls(section: str | None):
             for k, (v, src) in sorted(entries.items()):
                 suffix = click.style("  (built-in)", fg="bright_black") if src == "built-in" else ""
                 click.echo(f"  {k:<20}{v}{suffix}")
+
+
+@main.group("charts")
+def charts_group():
+    """Manage Superset datasets and charts for this workspace."""
+
+
+@charts_group.command("sync")
+@click.argument("table_name")
+@click.option("--tier", default="bronze", type=click.Choice(["bronze", "silver", "gold"]), show_default=True)
+@click.option("--schema", "schema_override", default=None, help="Trino schema (default: current git branch)")
+def charts_sync(table_name: str, tier: str, schema_override: str | None):
+    """Ensure a Superset dataset + table chart exist for TABLE_NAME.
+
+    Creates the dataset if absent, then creates a table chart if none exists.
+    Safe to re-run — both steps are idempotent.
+    """
+    _cwd = Path.cwd()
+    for _ef in [".env", ".workspaces.env"]:
+        load_dotenv(_cwd / _ef)
+    from steve_cli.storage.branch import get_branch_prefix
+    from steve_cli.superset.client import _make_superset_client
+
+    schema = schema_override or get_branch_prefix()
+    ss = _make_superset_client()
+    ds = ss.ensure_dataset(tier, schema, table_name)
+    ds_id = ds.get("id")
+    if not ds_id:
+        click.secho(f"✗ Dataset creation succeeded but returned no id — check Superset manually.", fg="yellow", err=True)
+        raise SystemExit(1)
+    chart = ss.ensure_chart(ds_id, table_name)
+    click.secho(
+        f"✓ Dataset: {schema}.{table_name} (id={ds_id})  "
+        f"Chart: {chart.get('slice_name', table_name + ' (table)')} (id={chart.get('id')})",
+        fg="green",
+    )
+
+
+@charts_group.command("list")
+@click.option("--tier", default="bronze", type=click.Choice(["bronze", "silver", "gold"]), show_default=True)
+def charts_list(tier: str):
+    """List Superset datasets registered for this workspace tier."""
+    _cwd = Path.cwd()
+    for _ef in [".env", ".workspaces.env"]:
+        load_dotenv(_cwd / _ef)
+    from steve_cli.superset.client import _make_superset_client
+
+    ss = _make_superset_client()
+    datasets = ss.list_datasets(tier)
+    if not datasets:
+        click.echo("No datasets found.")
+        return
+    for ds in datasets:
+        click.echo(f"  {ds.get('schema', '')}.{ds.get('table_name', '')}  (id={ds.get('id')})")
+
 
 
 _register_aliases()
