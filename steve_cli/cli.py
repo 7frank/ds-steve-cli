@@ -1255,6 +1255,26 @@ def policies_policy_rm(pdp_name: str | None, yes: bool):
         sys.exit(1)
 
 
+def _extract_stp_token(pasted: str) -> str | None:
+    """Return the stp_ token from a paste, handling raw tokens and base64 token-data blobs."""
+    pasted = pasted.strip()
+    if pasted.startswith("stp_"):
+        return pasted
+    import re as _re
+    m = _re.search(r'(?:--token\s+)?(stp_\S+)', pasted)
+    if m:
+        return m.group(1)
+    try:
+        import base64 as _b64, json as _json
+        decoded = _json.loads(_b64.b64decode(pasted + "==").decode())
+        tok = decoded.get("token", "")
+        if tok.startswith("stp_"):
+            return tok
+    except Exception:
+        pass
+    return None
+
+
 @main.command("login")
 @click.argument("workspace_name_arg", required=False, default=None, metavar="WORKSPACE_NAME")
 @click.option("--token", default=None, help="Service principal token (stp_...) to save")
@@ -1397,14 +1417,13 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
             click.secho("  Browser opened.", fg="green")
         except Exception:
             click.secho("  Could not open browser — open the URL manually.", fg="yellow")
-        _pasted = click.prompt("\nPaste your token").strip()
-        if not _pasted.startswith("stp_"):
-            import re as _re_tok
-            _tok_match = _re_tok.search(r'(?:--token\s+)?(stp_\S+)', _pasted)
-            if _tok_match:
-                _pasted = _tok_match.group(1)
-        if not _pasted.startswith("stp_"):
-            click.secho("Token must start with 'stp_'.", fg="red", err=True)
+        _pasted = _extract_stp_token(click.prompt("\nPaste your token or token-data blob").strip())
+        if not _pasted:
+            click.secho(
+                "Could not find a token. Expected 'stp_...' or the base64 token-data blob from the Admin UI.\n"
+                "Alternatively run: steve login --token-data <blob>",
+                fg="red", err=True,
+            )
             raise SystemExit(1)
         from steve_cli.auth import save_credentials as _sc2
         _s3: str | None = None
@@ -1437,15 +1456,13 @@ def login(workspace_name_arg: str | None, token: str | None, workspace_id: str |
             click.secho("  Browser opened.", fg="green")
         except Exception:
             click.secho("  Could not open browser — open the URL manually.", fg="yellow")
-        _pasted = click.prompt("\nPaste your token").strip()
-        # Accept full "steve login --token stp_... --workspace ..." if pasted by mistake
-        if not _pasted.startswith("stp_"):
-            import re as _re_tok
-            _tok_match = _re_tok.search(r'(?:--token\s+)?(stp_\S+)', _pasted)
-            if _tok_match:
-                _pasted = _tok_match.group(1)
-        if not _pasted.startswith("stp_"):
-            click.secho("Token must start with 'stp_'.", fg="red", err=True)
+        _pasted = _extract_stp_token(click.prompt("\nPaste your token or token-data blob").strip())
+        if not _pasted:
+            click.secho(
+                "Could not find a token. Expected 'stp_...' or the base64 token-data blob from the Admin UI.\n"
+                "Alternatively run: steve login --token-data <blob>",
+                fg="red", err=True,
+            )
             raise SystemExit(1)
         from steve_cli.auth import save_credentials as _sc2
         _s3: str | None = None
