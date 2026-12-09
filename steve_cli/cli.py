@@ -656,6 +656,19 @@ def setup_env(workspace_name_or_id: str | None, stage: str | None, out_file: str
 
         content = enc_file.read_text()
         if "ENC[" not in content and "sops:" not in content:
+            # Post-vault-migration: .enc.env is a plain identity file (WORKSPACE_NAME/WORKSPACE_ID only).
+            # Auto-fall back to the platform API to fetch the full set of workspace secrets.
+            plain_vars = {
+                k: v
+                for raw in content.splitlines()
+                if "=" in (ln := raw.strip()) and not ln.startswith("#")
+                for k, v in [ln.split("=", 1)]
+            }
+            ws_id = plain_vars.get("WORKSPACE_ID")
+            if ws_id:
+                click.echo(f"   ℹ️  Plain .enc.env — fetching secrets from platform API (workspace: {ws_id})…")
+                _setup_env_via_api(ws_id, stage, out_file)
+                return
             click.echo("   ⚠️  Not SOPS encrypted, skipping.")
             continue
 
@@ -2749,17 +2762,25 @@ def workspace_clone(name: str | None, stage, target_dir: str | None, dry_run: bo
 
     # Step B: Git clone
     _header("Git clone")
-    clone_cmd = ["git", "clone", git_url]
+    # Inject token into URL for HTTPS auth (oauth2:TOKEN@ prefix works with Gitea and GitHub)
+    clone_url = git_url
+    if token and git_url.startswith("https://"):
+        import urllib.parse as _up
+        _p = _up.urlparse(git_url)
+        _netloc = f"oauth2:{token}@{_p.hostname}" + (f":{_p.port}" if _p.port else "")
+        clone_url = _up.urlunparse(_p._replace(netloc=_netloc))
+    clone_cmd = ["git", "clone", clone_url]
     if target_dir:
         clone_cmd.append(target_dir)
-    clone_cmd_str = " ".join(clone_cmd)
+    # Print without token
+    clone_cmd_str = " ".join(["git", "clone", git_url] + ([target_dir] if target_dir else []))
     if dry_run:
         _cmd(clone_cmd_str)
     else:
         click.echo(f"  $ {clone_cmd_str}")
-        result = _subprocess.run(clone_cmd)
+        result = _subprocess.run(clone_cmd, capture_output=True)
         if result.returncode != 0:
-            raise click.ClickException("git clone failed.")
+            raise click.ClickException(f"git clone failed.\n{result.stderr.decode().strip()}")
         _ok(f"Cloned into {clone_dir}/")
 
     if dry_run:
