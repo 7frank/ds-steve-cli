@@ -621,8 +621,24 @@ def setup():
 
 
 @setup.command("env")
-def setup_env():
-    """Decrypt SOPS-encrypted .env files in current directory and write plaintext .env files."""
+@click.option("--workspace", "workspace_name_or_id", default=None, metavar="NAME_OR_ID",
+              help="Fetch env vars from the platform API (no sops/age needed). Pass workspace name or ID.")
+@click.option("--stage", default=None, help="Stage to target (e.g. dev, prod). Used with --workspace.")
+@click.option("--out", "out_file", default=".env", show_default=True,
+              help="Output .env file path when using --workspace.")
+def setup_env(workspace_name_or_id: str | None, stage: str | None, out_file: str):
+    """Decrypt SOPS-encrypted .env files, or fetch env vars from the platform API.
+
+    Without --workspace: decrypts *.enc.env files in the current directory using sops.
+
+    With --workspace NAME_OR_ID: calls the platform API and writes env vars to .env
+    without needing sops or age installed.
+    """
+    if workspace_name_or_id:
+        _setup_env_via_api(workspace_name_or_id, stage, out_file)
+        return
+
+    # --- SOPS path (original behaviour) ---
     cwd = Path.cwd()
     found: List[Path] = []
     for pattern in ["*.enc.env", "*.encrypted.env"]:
@@ -632,6 +648,7 @@ def setup_env():
 
     if not found:
         click.echo("No *.enc.env or *.encrypted.env files found.")
+        click.echo("Tip: use --workspace NAME to fetch env vars from the platform API without sops.")
         return
 
     for enc_file in found:
@@ -662,15 +679,54 @@ def setup_env():
             click.echo(f"   🔑 Keys: {click.style(', '.join(keys), fg='green')}")
 
         stem = enc_file.name.replace(".encrypted.env", "").replace(".enc.env", "")
-        out_file = cwd / f"{stem}.env"
-        out_file.write_text(result.stdout)
+        out = cwd / f"{stem}.env"
+        out.write_text(result.stdout)
 
-        click.echo(f"   ✅ Decrypted -> {click.style(out_file.name, fg='cyan')}")
+        click.echo(f"   ✅ Decrypted -> {click.style(out.name, fg='cyan')}")
         cmd = f"""set -a
-        source {out_file.name}
+        source {out.name}
         set +a"""
 
         click.echo(f"   💡 Run:\n{click.style(cmd, fg='yellow')}")
+
+
+def _setup_env_via_api(workspace_name_or_id: str, stage: str | None, out_file: str) -> None:
+    """Fetch workspace env vars from the platform API and write to a .env file."""
+    import json as _json
+    import urllib.parse as _urlparse
+    import urllib.request as _urlreq
+
+    stage_label, datameshx_url, token = _resolve_stage(stage)
+    click.secho(f"[{stage_label}] Fetching env vars for workspace '{workspace_name_or_id}'...", fg="cyan")
+
+    # Resolve name → ID if needed
+    ws_id = _resolve_workspace_id(datameshx_url, token, workspace_name_or_id)
+
+    params = _urlparse.urlencode({"input": _json.dumps({"json": {"id": ws_id}})})
+    req = _urlreq.Request(
+        f"{datameshx_url}/trpc/getWorkspaceSecrets?{params}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with _urlreq.urlopen(req, timeout=15) as resp:
+            data = _json.loads(resp.read().decode())
+    except Exception as e:
+        raise click.ClickException(f"Failed to fetch secrets: {e}")
+
+    result = data.get("result", {}).get("data", {}).get("json", {})
+    env_vars: dict = result.get("envVars", {})
+
+    if not env_vars:
+        raise click.ClickException("No envVars returned from the platform API. Is the workspace provisioned?")
+
+    out_path = Path(out_file)
+    lines = [f"{k}={v}" for k, v in sorted(env_vars.items())]
+    out_path.write_text("\n".join(lines) + "\n")
+
+    keys = list(env_vars.keys())
+    click.secho(f"🔑 Keys: {', '.join(keys)}", fg="green")
+    click.secho(f"✅ Written -> {click.style(str(out_path), fg='cyan')}")
+    click.secho(f"💡 Run:\n{click.style(f'set -a && source {out_file} && set +a', fg='yellow')}")
 
 def _detect_workspaces() -> List[str]:
     tiers = {"BRONZE", "SILVER", "GOLD"}
