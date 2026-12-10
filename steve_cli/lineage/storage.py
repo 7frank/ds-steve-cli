@@ -110,16 +110,37 @@ class LineageStorage:
         return df
 
     def read_csv(self, path: str, validator: Any = None, **kwargs: Any) -> Any:
-        import polars as pl
-        return self.read_df(path, lambda b: pl.read_csv(b, **kwargs), validator)
+        def _read(b: bytes) -> Any:
+            try:
+                import polars as pl
+                return pl.read_csv(b, **kwargs)
+            except ImportError:
+                import pandas as pd
+                from io import BytesIO
+                return pd.read_csv(BytesIO(b), **kwargs)
+        return self.read_df(path, _read, validator)
 
     def read_parquet(self, path: str, validator: Any = None, **kwargs: Any) -> Any:
-        import polars as pl
-        return self.read_df(path, lambda b: pl.read_parquet(b, **kwargs), validator)
+        def _read(b: bytes) -> Any:
+            try:
+                import polars as pl
+                return pl.read_parquet(b, **kwargs)
+            except ImportError:
+                import pandas as pd
+                from io import BytesIO
+                return pd.read_parquet(BytesIO(b), **kwargs)
+        return self.read_df(path, _read, validator)
 
     def read_excel(self, path: str, validator: Any = None, **kwargs: Any) -> Any:
-        import polars as pl
-        return self.read_df(path, lambda b: pl.read_excel(b, **kwargs), validator)
+        def _read(b: bytes) -> Any:
+            try:
+                import polars as pl
+                return pl.read_excel(b, **kwargs)
+            except ImportError:
+                import pandas as pd
+                from io import BytesIO
+                return pd.read_excel(BytesIO(b), **kwargs)
+        return self.read_df(path, _read, validator)
 
     def write_df(self, path: str, df: Any, serializer: Callable, mode: str = "append",
                  key: str | list[str] | None = None) -> DatasetHandle:
@@ -129,13 +150,22 @@ class LineageStorage:
 
     def write_csv(self, path: str, df: Any, mode: str = "append",
                   key: str | list[str] | None = None, **kwargs: Any) -> DatasetHandle:
-        return self.write_df(path, df, lambda d: d.write_csv(**kwargs).encode(), mode=mode, key=key)
+        def _to_bytes(d: Any) -> bytes:
+            type_name = type(d).__module__
+            if type_name.startswith("pandas"):
+                return d.to_csv(index=False, **kwargs).encode()
+            return d.write_csv(**kwargs).encode()
+        return self.write_df(path, df, _to_bytes, mode=mode, key=key)
 
     def write_parquet(self, path: str, df: Any, mode: str = "append",
                       key: str | list[str] | None = None, **kwargs: Any) -> DatasetHandle:
         def _to_bytes(d: Any) -> bytes:
             buf = BytesIO()
-            d.write_parquet(buf, **kwargs)
+            type_name = type(d).__module__
+            if type_name.startswith("pandas"):
+                d.to_parquet(buf, **kwargs)
+            else:
+                d.write_parquet(buf, **kwargs)
             return buf.getvalue()
         return self.write_df(path, df, _to_bytes, mode=mode, key=key)
 

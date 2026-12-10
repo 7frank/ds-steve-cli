@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 class S3Storage:
     def __init__(self, tier: str = "bronze", workspace: str | None = None):
+        import warnings
+        warnings.warn(
+            "S3Storage is deprecated. Use LakekeeperStorage via get_files() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.tier = tier.lower()
         self._branch = get_branch_prefix()
         self.endpoint, self.bucket, access_key, secret_key, required_vars = (

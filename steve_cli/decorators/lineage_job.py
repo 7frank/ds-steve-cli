@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from steve_cli.lineage.collector import make_session
-from steve_cli.storage.s3 import S3Storage
 from steve_cli.storage.trino import TrinoStorage
 from steve_cli.lineage.storage import LineageStorage
 
@@ -41,13 +40,14 @@ def lineage_job(
             session.start()
 
             def get_storage(tier: str = "bronze", workspace: str | None = None) -> LineageStorage:
-                ls = LineageStorage(
-                    storage=lambda: S3Storage(tier=tier, workspace=workspace),
-                    session=session,
+                import warnings
+                warnings.warn(
+                    "get_storage() is deprecated and will be removed in a future version. "
+                    "Use get_files() instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
                 )
-                if session.namespace in ("default", "unknown") and ls._dataset_namespace:
-                    session.namespace = ls._dataset_namespace
-                return ls
+                return get_files(tier=tier, workspace=workspace)
 
             def get_tables(tier: str = "bronze", workspace: str | None = None) -> LineageStorage:
                 return LineageStorage(
