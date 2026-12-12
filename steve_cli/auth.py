@@ -86,6 +86,41 @@ def _is_token_valid(token: str, stored_expires_at: Optional[str]) -> bool:
     return True
 
 
+def _token_ttl_seconds(token: str, stored_expires_at: Optional[str]) -> Optional[float]:
+    """Return seconds until expiry, or None if expiry cannot be determined."""
+    if token.startswith("stp_") and token[4:].count(".") >= 2:
+        try:
+            parts = token[4:].split(".")
+            padding = "=" * (-len(parts[1]) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(parts[1] + padding))
+            exp = payload.get("exp")
+            if exp:
+                return float(exp) - time.time()
+        except Exception:
+            pass
+    if stored_expires_at:
+        try:
+            delta = datetime.fromisoformat(stored_expires_at) - datetime.now(timezone.utc)
+            return delta.total_seconds()
+        except Exception:
+            pass
+    return None
+
+
+def get_workspaces_needing_login(workspace_names: list[str], min_ttl_seconds: float) -> list[str]:
+    """Return subset of workspace_names whose tokens are missing or expire within min_ttl_seconds."""
+    creds = load_credentials()
+    best: dict[str, float] = {}
+    for ws in creds.get("workspaces", {}).values():
+        name = ws.get("workspace_name", "")
+        if not name:
+            continue
+        ttl = _token_ttl_seconds(ws.get("token", ""), ws.get("expires_at"))
+        if ttl is not None:
+            best[name] = max(best.get(name, float("-inf")), ttl)
+    return [n for n in workspace_names if best.get(n, float("-inf")) < min_ttl_seconds]
+
+
 def get_any_valid_token() -> Optional[tuple[str, str]]:
     """Return (token, base_url) for the first non-expired workspace credential."""
     creds = load_credentials()
