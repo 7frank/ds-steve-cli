@@ -7,8 +7,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
-
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 
 _POLICY_VERSION = "v0"
@@ -54,6 +52,7 @@ class PolicyClient:
         self.token = token or get_token(workspace_id) or ""
 
     def __trpc(self, method: str, path: str, payload: dict | None = None) -> dict:
+        import httpx
         url = f"{self.endpoint}/api/trpc/{path}"
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         if method == "query":
@@ -108,6 +107,37 @@ class PolicyClient:
 
     def attach_pdp(self, workspace: str, pdp_id: str) -> None:
         self._trpc("mutation", "workspace.attachPdp", {"workspace": workspace, "pdpId": pdp_id})
+
+    def update_consumer_policy(
+        self,
+        producer_workspace: str,
+        consumer_workspace: str,
+        tables: list[dict],
+    ) -> dict:
+        import json as _json
+        import urllib.request as _urlreq
+        import urllib.error as _urlerr
+
+        url = f"{self.endpoint}/api/trpc/workspace.updateConsumerPolicy"
+        payload = _json.dumps({
+            "producerWorkspaceName": producer_workspace,
+            "consumerWorkspaceName": consumer_workspace,
+            "tables": tables,
+        }).encode()
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = _urlreq.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with _urlreq.urlopen(req, timeout=30) as resp:
+                data = _json.loads(resp.read().decode())
+        except _urlerr.HTTPError as e:
+            raise RuntimeError(f"updateConsumerPolicy failed ({e.code}): {e.read().decode()}") from e
+        if "error" in data:
+            raise RuntimeError(f"tRPC error: {data['error']}")
+        result = data.get("result", {})
+        inner = result.get("data", result) if isinstance(result, dict) else result
+        return inner.get("json", inner) if isinstance(inner, dict) else inner
 
     def apply_policies(self, workspace: str, pdp_name: str, rules: list[dict[str, Any]]) -> dict:
         return self._trpc("mutation", "workspace.applyPolicies", {

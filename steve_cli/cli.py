@@ -1460,6 +1460,51 @@ def policies_policy_rm(pdp_name: str | None, yes: bool):
         sys.exit(1)
 
 
+@policies.command("consumer")
+@click.option("--producer", required=True, help="Producer workspace name (owns the gold tables)")
+@click.option("--consumer", required=True, help="Consumer workspace name")
+@click.option("--json", "json_input", required=True,
+              help='JSON array of TrinoTablePolicy objects (same format as the UI). '
+                   'Pass [] to clear all policies for the consumer.')
+@click.option("--stage", default=None, help="Stage to target. Overrides STEVE_STAGE.")
+def policies_consumer(producer: str, consumer: str, json_input: str, stage: str | None):
+    """Set consumer table policies on the producer PCP.
+
+    Sends the same payload the ConsumerTrinoPolicy UI sends to workspace.updateConsumerPolicy.
+    """
+    import json as _json
+    _, datameshx_url, dmx_token = _resolve_stage(stage)
+    producer_id = _resolve_workspace_id(datameshx_url, dmx_token, producer)
+
+    from steve_cli.auth import get_service_url, get_token
+    pcp_url = get_service_url("pcp", producer_id)
+    if not pcp_url:
+        raise click.ClickException(
+            f"No PCP URL found for workspace '{producer}'. "
+            "Run 'steve login' to configure credentials."
+        )
+    pcp_token = get_token(producer_id)
+
+    try:
+        tables = _json.loads(json_input)
+    except _json.JSONDecodeError as e:
+        raise click.ClickException(f"Invalid JSON: {e}")
+    if not isinstance(tables, list):
+        raise click.ClickException("--json must be a JSON array of table policy objects")
+
+    from steve_cli.policies import PolicyClient
+    client = PolicyClient(endpoint=pcp_url, token=pcp_token)
+    try:
+        client.update_consumer_policy(producer, consumer, tables)
+    except Exception as e:
+        click.secho(f"ERROR: {e}", fg="red", bold=True, err=True)
+        sys.exit(1)
+    click.secho(
+        f"✓ Consumer policy updated: {consumer} → {producer} ({len(tables)} table(s))",
+        fg="green",
+    )
+
+
 def _extract_stp_token(pasted: str) -> str | None:
     """Return the stp_ token from a paste, handling raw tokens and base64 token-data blobs."""
     pasted = pasted.strip()
