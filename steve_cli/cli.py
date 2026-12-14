@@ -185,6 +185,64 @@ def jobs_list(jobs_file: Optional[Path]):
         click.echo()
 
 
+def _follow_job_run(datameshx_url: str, token: str, job_run_id: str, workspace_id: str) -> None:
+    """Subscribe to watchJobRun SSE and stream until DONE. Exits 1 on failure."""
+    import urllib.request as _urlreq
+    import urllib.parse as _urlparse
+    import json as _json
+
+    input_json = _json.dumps({'0': {'json': {'jobRunId': job_run_id, 'workspaceId': workspace_id}}})
+    params = _urlparse.urlencode({'batch': '1', 'input': input_json})
+    url = f"{datameshx_url}/trpc/watchJobRun?{params}"
+    req = _urlreq.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"})
+
+    _status_colors = {
+        'JOB_QUEUED': 'yellow', 'JOB_STARTED': 'cyan',
+        'JOB_SUCCESS': 'green', 'JOB_FAILED': 'red',
+        'JOB_ALREADY_RUNNING': 'yellow', 'JOB_CIRCUIT_BREAKER_OPEN': 'red',
+    }
+    _status_labels = {
+        'JOB_QUEUED': '⏳ queued', 'JOB_STARTED': '▶ started',
+        'JOB_SUCCESS': '✓ success', 'JOB_FAILED': '✗ failed',
+        'JOB_ALREADY_RUNNING': '⏭  already running', 'JOB_CIRCUIT_BREAKER_OPEN': '⛔ circuit breaker open',
+    }
+
+    try:
+        with _urlreq.urlopen(req, timeout=600) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8').rstrip('\r\n')
+                if not line.startswith('data: '):
+                    continue
+                try:
+                    payload = _json.loads(line[6:])
+                    items = payload if isinstance(payload, list) else [payload]
+                    for item in items:
+                        inner = (item.get('result') or {}).get('data', {})
+                        evt = inner.get('json', inner) if isinstance(inner, dict) else {}
+                        if not isinstance(evt, dict):
+                            continue
+                        t = evt.get('type')
+                        if t == 'LOG':
+                            click.echo(evt.get('line', ''))
+                        elif t == 'STATUS':
+                            status = evt.get('status', '')
+                            msg = evt.get('message', '')
+                            label = _status_labels.get(status, status)
+                            color = _status_colors.get(status, 'white')
+                            click.secho(f"  [{label}]{' — ' + msg if msg else ''}", fg=color)
+                        elif t == 'DONE':
+                            if not evt.get('success'):
+                                click.secho(f"✗ Job failed (exitCode={evt.get('exitCode', '?')})", fg='red', err=True)
+                                raise SystemExit(1)
+                            click.secho("✓ Job finished successfully.", fg='green')
+                except Exception:
+                    continue
+    except SystemExit:
+        raise
+    except Exception as e:
+        raise click.ClickException(f"Error following job run: {e}")
+
+
 @jobs.command('run')
 @click.argument('job_name')
 @click.option('--jobs-file', '-f', type=click.Path(exists=True, path_type=Path),
@@ -192,21 +250,23 @@ def jobs_list(jobs_file: Optional[Path]):
 @click.option('--remote', is_flag=True, help='Trigger the job via the platform API instead of running locally.')
 @click.option('--workspace', 'workspace_name', default=None, help='Workspace name (required for --remote).')
 @click.option('--stage', default=None, help='Stage to target (for --remote).')
-@click.option('--cooldown', 'cooldown_seconds', default=60, type=int,
-              help='Skip if the most recent run started within N seconds (default: 60). Pass 0 to disable.')
-def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_name: str | None, stage, cooldown_seconds: int):
+@click.option('--follow', is_flag=True, help='Stream job logs and wait for completion (exit 1 on failure).')
+def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_name: str | None, stage, follow: bool):
     """Run a job by name."""
     if remote:
         _, datameshx_url, token = _resolve_stage(stage)
         ws_id = _resolve_workspace_id(datameshx_url, token, workspace_name)
         result = _trpc_mutation(datameshx_url, token, 'triggerJob',
-                                {'workspaceId': ws_id, 'jobName': job_name, 'cooldownSeconds': cooldown_seconds})
-        data = (result.get('result') or {}).get('data', {})
+                                {'workspaceId': ws_id, 'jobName': job_name})
+        raw = (result.get('result') or {}).get('data', {})
+        data = raw.get('json', raw)  # unwrap superjson transformer
         run_id = data.get('jobRunId', '?')
         if data.get('skipped'):
-            click.secho(f"⏭  Job '{job_name}' skipped — started within last {cooldown_seconds}s (jobRunId={run_id})", fg='yellow')
+            click.secho(f"⏭  Job '{job_name}' already running (jobRunId={run_id})", fg='yellow')
         else:
             click.secho(f"✓ Job '{job_name}' triggered (jobRunId={run_id})", fg='green')
+        if follow and run_id != '?':
+            _follow_job_run(datameshx_url, token, run_id, ws_id)
         return
 
     config = JobsConfig(jobs_file)
