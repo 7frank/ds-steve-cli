@@ -80,6 +80,65 @@ steve buckets
 
 ---
 
+## Workspaces
+
+Commands for managing workspaces and cross-workspace data access. Available as `steve workspace` or the alias `steve ws`.
+
+### `steve ws ls` — list workspaces
+
+```bash
+steve ws ls                   # list all active workspaces
+steve ws ls --stage dev
+```
+
+### `steve ws create` — create a workspace
+
+```bash
+steve ws create <name>
+steve ws create <name> --template <template-id>
+steve ws create <name> --git-url <url> --branch <branch>
+steve ws create <name> --skip-if-exists
+steve ws create <name> --stage dev
+```
+
+### `steve ws link` — link consumer to producer
+
+Links a consumer workspace to a producer workspace so the consumer can access the producer's gold tables. If you own the producer, the link is created immediately. If you own the consumer, a request is sent to the producer owner for approval.
+
+```bash
+steve ws link <consumer> <provider>
+steve ws link mittelwerk-exec-cockpit mittelwerk-sales
+steve ws link <consumer> <provider> --stage dev
+steve ws link <consumer> <provider> --message "Needed for executive reporting"
+```
+
+### `steve ws clone` — clone a workspace repository
+
+```bash
+steve ws clone                     # interactive picker
+steve ws clone <name>
+steve ws clone <name> --dir ./my-workspace
+steve ws clone <name> --dry-run
+```
+
+### `steve ws deactivate` / `reactivate` / `rm`
+
+```bash
+steve ws deactivate <name>
+steve ws reactivate <name>
+steve ws rm <name> [--force]
+```
+
+### `steve ws label` — manage workspace labels
+
+```bash
+steve ws label add <name> <label>
+steve ws label rm <name> <label>
+steve ws label ls <name>
+```
+
+---
+
 ## Data Lakehouse
 
 Commands for working with the lakehouse layer: Iceberg tables accessed via Trino.
@@ -164,6 +223,8 @@ Desired state is persisted per slot — slots with `desired=running` are automat
 
 ## Governance
 
+Commands for managing access policies on the Policy Control Plane (PCP). Available as `steve policies` or the alias `steve p`.
+
 ### `steve policies apply` — apply access policies
 
 Applies role-based access policies from a YAML file to the Policy Control Plane.
@@ -171,7 +232,74 @@ Applies role-based access policies from a YAML file to the Policy Control Plane.
 ```bash
 steve policies apply                      # apply from ./policies/access.yaml
 steve policies apply -f custom/path.yaml
+steve policies apply --validate warn      # warn about unknown tables/schemas
+steve policies apply --validate error     # fail on unknown tables/schemas
 ```
+
+### `steve policies ls` — list registered PDPs
+
+Lists all registered Policy Decision Points and their attached workspaces and policy names.
+
+```bash
+steve policies ls
+```
+
+### `steve policies show` — show policy content
+
+Shows the full Rego/JSON policy content for a PDP. Interactive picker if no name is given.
+
+```bash
+steve policies show
+steve policies show <pdp-name>
+```
+
+### `steve policies diff` — diff local vs live policies
+
+Shows the diff between local policy files and the live PCP state.
+
+```bash
+steve policies diff
+steve policies diff -f custom/path.yaml
+```
+
+### `steve policies consumer` — set consumer table policies
+
+Sets the row/column access policies that control which gold tables a consumer workspace can query. Sends the same payload as the ConsumerTrinoPolicy UI. Use an empty array to clear all policies.
+
+```bash
+steve policies consumer \
+  --producer <producer-workspace> \
+  --consumer <consumer-workspace> \
+  --json '<policy-array>'
+
+# Example: grant access to three gold tables
+steve policies consumer \
+  --producer mittelwerk-sales \
+  --consumer mittelwerk-exec-cockpit \
+  --stage dev \
+  --json '[
+    {"tableName":"gold_revenue","branch":"main"},
+    {"tableName":"gold_profitability","branch":"main"},
+    {"tableName":"gold_sales_pipeline","branch":"main"}
+  ]'
+
+# Clear all policies for a consumer
+steve policies consumer \
+  --producer mittelwerk-sales \
+  --consumer mittelwerk-exec-cockpit \
+  --json '[]'
+```
+
+The `--json` array accepts `TrinoTablePolicy` objects:
+
+| Field | Required | Description |
+|---|---|---|
+| `tableName` | yes | Gold table name (without schema prefix) |
+| `branch` | yes | Branch / Iceberg snapshot label (e.g. `main`) |
+| `allowedColumns` | no | Column allowlist; omit to allow all columns |
+| `rowFilter` | no | OPA Rego expression for row-level filtering |
+
+The producer workspace must already be linked as a data source for the consumer (`steve ws link`).
 
 ---
 
@@ -185,6 +313,7 @@ steve policies apply -f custom/path.yaml
 | `REGISTRY_ORG` | `ontology` | Org claim for minted JWT |
 | `VKG_CONTROL_PLANE_URL` | `ontology push`, `vkg` | Control plane URL (default: `http://localhost:18081`) |
 | `TRINO_ENDPOINT` | `ontology push`, `tables` | Trino HTTP URL for snapshot capture and table browsing |
+| `STEVE_STAGE` | all platform commands | Default stage (`dev`, `prod`); overridden by `--stage` |
 
 ---
 
