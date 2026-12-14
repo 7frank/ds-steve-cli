@@ -243,6 +243,41 @@ def _follow_job_run(datameshx_url: str, token: str, job_run_id: str, workspace_i
         raise click.ClickException(f"Error following job run: {e}")
 
 
+def _follow_job_chain(datameshx_url: str, token: str, workspace_id: str, root_job_name: str, root_job_run_id: str) -> None:
+    """Subscribe to watchJobChain SSE and stream until all transitive jobs complete."""
+    import urllib.request as _urlreq
+    import urllib.parse as _urlparse
+    import json as _json
+
+    input_json = _json.dumps({'0': {'json': {
+        'workspaceId': workspace_id,
+        'rootJobName': root_job_name,
+        'rootJobRunId': root_job_run_id,
+    }}})
+    params = _urlparse.urlencode({'batch': '1', 'input': input_json})
+    url = f"{datameshx_url}/trpc/watchJobChain?{params}"
+    req = _urlreq.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"})
+    try:
+        with _urlreq.urlopen(req, timeout=600) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8').rstrip('\r\n')
+                if not line.startswith('data: '):
+                    continue
+                try:
+                    payload = _json.loads(line[6:])
+                    for item in (payload if isinstance(payload, list) else [payload]):
+                        inner = (item.get('result') or {}).get('data', {})
+                        evt = inner.get('json', inner) if isinstance(inner, dict) else {}
+                        if isinstance(evt, dict):
+                            _handle_watch_event(evt)
+                except Exception:
+                    continue
+    except SystemExit:
+        raise
+    except Exception as e:
+        raise click.ClickException(f"Error following job chain: {e}")
+
+
 @jobs.command('run')
 @click.argument('job_name')
 @click.option('--jobs-file', '-f', type=click.Path(exists=True, path_type=Path),
@@ -251,7 +286,8 @@ def _follow_job_run(datameshx_url: str, token: str, job_run_id: str, workspace_i
 @click.option('--workspace', 'workspace_name', default=None, help='Workspace name (required for --remote).')
 @click.option('--stage', default=None, help='Stage to target (for --remote).')
 @click.option('--follow', is_flag=True, help='Stream job logs and wait for completion (exit 1 on failure).')
-def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_name: str | None, stage, follow: bool):
+@click.option('--transitive', is_flag=True, help='With --follow: also follow all transitively dependent jobs.')
+def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_name: str | None, stage, follow: bool, transitive: bool):
     """Run a job by name."""
     if remote:
         _, datameshx_url, token = _resolve_stage(stage)
@@ -266,7 +302,10 @@ def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_n
         else:
             click.secho(f"✓ Job '{job_name}' triggered (jobRunId={run_id})", fg='green')
         if follow and run_id != '?':
-            _follow_job_run(datameshx_url, token, run_id, ws_id)
+            if transitive:
+                _follow_job_chain(datameshx_url, token, ws_id, job_name, run_id)
+            else:
+                _follow_job_run(datameshx_url, token, run_id, ws_id)
         return
 
     config = JobsConfig(jobs_file)
