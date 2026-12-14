@@ -189,8 +189,26 @@ def jobs_list(jobs_file: Optional[Path]):
 @click.argument('job_name')
 @click.option('--jobs-file', '-f', type=click.Path(exists=True, path_type=Path),
               help='Path to jobs.yaml file (default: ./jobs.yaml)')
-def jobs_run(job_name: str, jobs_file: Optional[Path]):
+@click.option('--remote', is_flag=True, help='Trigger the job via the platform API instead of running locally.')
+@click.option('--workspace', 'workspace_name', default=None, help='Workspace name (required for --remote).')
+@click.option('--stage', default=None, help='Stage to target (for --remote).')
+@click.option('--cooldown', 'cooldown_seconds', default=60, type=int,
+              help='Skip if the most recent run started within N seconds (default: 60). Pass 0 to disable.')
+def jobs_run(job_name: str, jobs_file: Optional[Path], remote: bool, workspace_name: str | None, stage, cooldown_seconds: int):
     """Run a job by name."""
+    if remote:
+        _, datameshx_url, token = _resolve_stage(stage)
+        ws_id = _resolve_workspace_id(datameshx_url, token, workspace_name)
+        result = _trpc_mutation(datameshx_url, token, 'triggerJob',
+                                {'workspaceId': ws_id, 'jobName': job_name, 'cooldownSeconds': cooldown_seconds})
+        data = (result.get('result') or {}).get('data', {})
+        run_id = data.get('jobRunId', '?')
+        if data.get('skipped'):
+            click.secho(f"⏭  Job '{job_name}' skipped — started within last {cooldown_seconds}s (jobRunId={run_id})", fg='yellow')
+        else:
+            click.secho(f"✓ Job '{job_name}' triggered (jobRunId={run_id})", fg='green')
+        return
+
     config = JobsConfig(jobs_file)
     job = config.get_job(job_name)
     if not job:
