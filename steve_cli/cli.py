@@ -191,8 +191,8 @@ def _follow_job_run(datameshx_url: str, token: str, job_run_id: str, workspace_i
     import urllib.parse as _urlparse
     import json as _json
 
-    input_json = _json.dumps({'0': {'json': {'jobRunId': job_run_id, 'workspaceId': workspace_id}}})
-    params = _urlparse.urlencode({'batch': '1', 'input': input_json})
+    input_json = _json.dumps({'json': {'jobRunId': job_run_id, 'workspaceId': workspace_id}})
+    params = _urlparse.urlencode({'input': input_json})
     url = f"{datameshx_url}/trpc/watchJobRun?{params}"
     req = _urlreq.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"})
 
@@ -215,26 +215,23 @@ def _follow_job_run(datameshx_url: str, token: str, job_run_id: str, workspace_i
                     continue
                 try:
                     payload = _json.loads(line[6:])
-                    items = payload if isinstance(payload, list) else [payload]
-                    for item in items:
-                        inner = (item.get('result') or {}).get('data', {})
-                        evt = inner.get('json', inner) if isinstance(inner, dict) else {}
-                        if not isinstance(evt, dict):
-                            continue
-                        t = evt.get('type')
-                        if t == 'LOG':
-                            click.echo(evt.get('line', ''))
-                        elif t == 'STATUS':
-                            status = evt.get('status', '')
-                            msg = evt.get('message', '')
-                            label = _status_labels.get(status, status)
-                            color = _status_colors.get(status, 'white')
-                            click.secho(f"  [{label}]{' — ' + msg if msg else ''}", fg=color)
-                        elif t == 'DONE':
-                            if not evt.get('success'):
-                                click.secho(f"✗ Job failed (exitCode={evt.get('exitCode', '?')})", fg='red', err=True)
-                                raise SystemExit(1)
-                            click.secho("✓ Job finished successfully.", fg='green')
+                    evt = payload.get('json', payload) if isinstance(payload, dict) else {}
+                    if not isinstance(evt, dict):
+                        continue
+                    t = evt.get('type')
+                    if t == 'LOG':
+                        click.echo(evt.get('line', ''))
+                    elif t == 'STATUS':
+                        status = evt.get('status', '')
+                        msg = evt.get('message', '')
+                        label = _status_labels.get(status, status)
+                        color = _status_colors.get(status, 'white')
+                        click.secho(f"  [{label}]{' — ' + msg if msg else ''}", fg=color)
+                    elif t == 'DONE':
+                        if not evt.get('success'):
+                            click.secho(f"✗ Job failed (exitCode={evt.get('exitCode', '?')})", fg='red', err=True)
+                            raise SystemExit(1)
+                        click.secho("✓ Job finished successfully.", fg='green')
                 except Exception:
                     continue
     except SystemExit:
@@ -249,12 +246,22 @@ def _follow_job_chain(datameshx_url: str, token: str, workspace_id: str, root_jo
     import urllib.parse as _urlparse
     import json as _json
 
-    input_json = _json.dumps({'0': {'json': {
+    _status_colors = {
+        'JOB_QUEUED': 'yellow', 'JOB_STARTED': 'cyan',
+        'JOB_SUCCESS': 'green', 'JOB_FAILED': 'red',
+        'JOB_ALREADY_RUNNING': 'yellow', 'JOB_CIRCUIT_BREAKER_OPEN': 'red',
+    }
+    _status_labels = {
+        'JOB_QUEUED': '⏳ queued', 'JOB_STARTED': '▶ started',
+        'JOB_SUCCESS': '✓ success', 'JOB_FAILED': '✗ failed',
+        'JOB_ALREADY_RUNNING': '⏭  already running', 'JOB_CIRCUIT_BREAKER_OPEN': '⛔ circuit breaker open',
+    }
+    input_json = _json.dumps({'json': {
         'workspaceId': workspace_id,
         'rootJobName': root_job_name,
         'rootJobRunId': root_job_run_id,
-    }}})
-    params = _urlparse.urlencode({'batch': '1', 'input': input_json})
+    }})
+    params = _urlparse.urlencode({'input': input_json})
     url = f"{datameshx_url}/trpc/watchJobChain?{params}"
     req = _urlreq.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"})
     try:
@@ -265,11 +272,23 @@ def _follow_job_chain(datameshx_url: str, token: str, workspace_id: str, root_jo
                     continue
                 try:
                     payload = _json.loads(line[6:])
-                    for item in (payload if isinstance(payload, list) else [payload]):
-                        inner = (item.get('result') or {}).get('data', {})
-                        evt = inner.get('json', inner) if isinstance(inner, dict) else {}
-                        if isinstance(evt, dict):
-                            _handle_watch_event(evt)
+                    evt = payload.get('json', payload) if isinstance(payload, dict) else {}
+                    if not isinstance(evt, dict):
+                        continue
+                    t = evt.get('type')
+                    if t == 'LOG':
+                        click.echo(evt.get('line', ''))
+                    elif t == 'STATUS':
+                        status = evt.get('status', '')
+                        msg = evt.get('message', '')
+                        label = _status_labels.get(status, status)
+                        color = _status_colors.get(status, 'white')
+                        click.secho(f"  [{msg or root_job_name}] {label}", fg=color)
+                    elif t == 'DONE':
+                        if not evt.get('success'):
+                            click.secho(f"✗ Job chain failed (exitCode={evt.get('exitCode', '?')})", fg='red', err=True)
+                            raise SystemExit(1)
+                        click.secho("✓ Job chain finished successfully.", fg='green')
                 except Exception:
                     continue
     except SystemExit:
