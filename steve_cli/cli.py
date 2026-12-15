@@ -3197,11 +3197,35 @@ def charts_group():
     """Manage Superset datasets and charts for this workspace."""
 
 
+def _auto_detect_gold_producer(datameshx_url: str, dmx_token: str, ws_id: str) -> str | None:
+    """Return the single producer workspace ID for ws_id, or None if the workspace has no producers."""
+    import urllib.request as _urlreq
+    import json as _json
+    req = _urlreq.Request(
+        f"{datameshx_url}/api/v1/workspaces/{ws_id}/with-producers",
+        headers={"Authorization": f"Bearer {dmx_token}"},
+    )
+    with _urlreq.urlopen(req, timeout=10) as resp:
+        data = _json.loads(resp.read().decode())
+    producers = [w for w in data.get("workspaces", []) if w["id"] != ws_id]
+    if len(producers) == 1:
+        return producers[0]["id"]
+    if len(producers) > 1:
+        names = ", ".join(p.get("name", p["id"]) for p in producers)
+        raise click.ClickException(
+            f"Multiple producer workspaces found ({names}). Use --producer to specify one."
+        )
+    return None
+
+
 @charts_group.command("sync")
 @click.argument("table_name")
 @click.option("--tier", default="bronze", type=click.Choice(["bronze", "silver", "gold"]), show_default=True)
 @click.option("--schema", "schema_override", default=None, help="Trino schema (default: current git branch)")
-def charts_sync(table_name: str, tier: str, schema_override: str | None):
+@click.option("--producer", "producer_ws_name", default=None,
+              help="Producer workspace name; use its gold database instead of this workspace's own. "
+                   "Auto-detected for gold tier when this workspace is a consumer.")
+def charts_sync(table_name: str, tier: str, schema_override: str | None, producer_ws_name: str | None):
     """Ensure a Superset dataset + table chart exist for TABLE_NAME.
 
     Creates the dataset if absent, then creates a table chart if none exists.
@@ -3215,7 +3239,21 @@ def charts_sync(table_name: str, tier: str, schema_override: str | None):
 
     schema = schema_override or get_branch_prefix()
     ss = _make_superset_client()
-    ds = ss.ensure_dataset(tier, schema, table_name)
+
+    producer_ws_id = None
+    if producer_ws_name:
+        _, datameshx_url, dmx_token = _resolve_stage(None)
+        producer_ws_id = _resolve_workspace_id(datameshx_url, dmx_token, producer_ws_name)
+    elif tier == "gold":
+        try:
+            _, datameshx_url, dmx_token = _resolve_stage(None)
+            producer_ws_id = _auto_detect_gold_producer(datameshx_url, dmx_token, ss._ws_id)
+        except click.ClickException:
+            raise
+        except Exception:
+            pass  # fall through to own gold database
+
+    ds = ss.ensure_dataset(tier, schema, table_name, producer_ws_id=producer_ws_id)
     ds_id = ds.get("id")
     if not ds_id:
         click.secho(f"✗ Dataset creation succeeded but returned no id — check Superset manually.", fg="yellow", err=True)

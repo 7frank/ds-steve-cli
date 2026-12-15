@@ -42,8 +42,10 @@ class SupersetClient:
         kw["headers"] = self._auth(kw.get("headers", {"Content-Type": "application/json"}))
         return self.session.post(f"{self.base}{path}", **kw)
 
-    def find_database(self, tier: str) -> dict | None:
-        name_frag = f"workspace-{self._ws_id}-{tier}"
+    def find_database(self, tier: str, producer_ws_id: str | None = None) -> dict | None:
+        ws_id = producer_ws_id or self._ws_id
+        # Gold uses legacy key '-trino' to match TypeScript trinoDbKey()
+        name_frag = f"workspace-{ws_id}-trino" if tier == "gold" else f"workspace-{ws_id}-{tier}"
         encoded = urllib.parse.quote(name_frag)
         r = self._get(f"/api/v1/database/?q=(filters:!((col:database_name,opr:ct,value:{encoded})))")
         r.raise_for_status()
@@ -52,8 +54,8 @@ class SupersetClient:
                 return db
         return None
 
-    def ensure_dataset(self, tier: str, schema: str, table_name: str) -> dict:
-        db = self.find_database(tier)
+    def ensure_dataset(self, tier: str, schema: str, table_name: str, producer_ws_id: str | None = None) -> dict:
+        db = self.find_database(tier, producer_ws_id=producer_ws_id)
         if not db:
             raise RuntimeError(f"Superset Trino database for tier '{tier}' not found")
         db_id = db["id"]
@@ -71,6 +73,27 @@ class SupersetClient:
             "/api/v1/dataset/",
             json={"database": db_id, "schema": schema, "table_name": table_name},
         )
+        if r.status_code == 422:
+            if "already exists" in r.text:
+                # Dataset exists but isn't visible to the current user (e.g. consumer role not yet
+                # provisioned). Broaden the search: drop schema filter and match by table_name only.
+                r2 = self._get(
+                    f"/api/v1/dataset/?q=(filters:!("
+                    f"(col:database,opr:rel_o_m,value:{db_id}),"
+                    f"(col:table_name,opr:eq,value:{urllib.parse.quote(table_name)})))"
+                )
+                r2.raise_for_status()
+                for ds in r2.json().get("result", []):
+                    if ds.get("table_name") == table_name:
+                        return ds
+                raise RuntimeError(
+                    f"Dataset {table_name} already exists in Superset (db={db_id}) "
+                    "but is not visible to this workspace."
+                )
+            if "could not be found" in r.text:
+                raise RuntimeError(
+                    f"Table {table_name} not found in Trino — has the producer workspace published it?"
+                )
         r.raise_for_status()
         return r.json().get("data") or r.json().get("result") or {}
 
