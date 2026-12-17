@@ -112,6 +112,12 @@ class SupersetClient:
         kw["headers"] = self._auth(kw.get("headers", {"Content-Type": "application/json"}))
         return self.session.put(f"{self.base}{path}", **kw)
 
+    def _delete(self, path: str, **kw) -> requests.Response:
+        kw.setdefault("verify", False)
+        kw.setdefault("timeout", 30)
+        kw["headers"] = self._auth(kw.get("headers", {}))
+        return self.session.delete(f"{self.base}{path}", **kw)
+
     def get_dataset(self, dataset_id: int) -> dict:
         r = self._get(f"/api/v1/dataset/{dataset_id}")
         r.raise_for_status()
@@ -250,6 +256,48 @@ class SupersetClient:
         r = self._get("/api/v1/chart/export/", params={"q": _json.dumps([chart_id])})
         r.raise_for_status()
         return r.content
+
+    # viz_types where POST /api/v1/chart/data returns "Empty query?" even for healthy charts
+    _SKIP_VALIDATE_VIZ = frozenset({"big_number_total", "big_number", "big_number_trend", "table", "pivot_table_v2"})
+
+    def validate_chart(self, chart_id: int) -> str | None:
+        """Run a dry-run chart data request; return an error string or None if OK.
+
+        Returns None for chart types that don't support the data endpoint (e.g. big_number).
+        """
+        import json as _json
+        chart = self.get_chart(chart_id)
+        datasource_id = chart.get("datasource_id")
+        datasource_type = chart.get("datasource_type", "table")
+        params = chart.get("params") or "{}"
+        if isinstance(params, str):
+            params = _json.loads(params)
+        if params.get("viz_type") in self._SKIP_VALIDATE_VIZ:
+            return None
+        # Strip fields that belong at the top level, not inside the query object
+        query = {k: v for k, v in params.items() if k not in ("datasource", "datasource_id", "datasource_type")}
+        payload = {
+            "datasource": {"id": datasource_id, "type": datasource_type},
+            "force": False,
+            "queries": [query],
+            "result_format": "json",
+            "result_type": "full",
+        }
+        r = self._post("/api/v1/chart/data", json=payload)
+        if r.status_code == 200:
+            body = r.json()
+            for q in body.get("result", []):
+                if q.get("error"):
+                    return q["error"]
+                if q.get("status") == "failed":
+                    return q.get("message") or "query failed"
+            return None
+        try:
+            body = r.json()
+            msg = body.get("message") or str(body)
+            return msg
+        except Exception:
+            return f"HTTP {r.status_code}"
 
     def import_dashboard_bundle(self, zip_bytes: bytes, overwrite: bool = True) -> None:
         import io, json as _json

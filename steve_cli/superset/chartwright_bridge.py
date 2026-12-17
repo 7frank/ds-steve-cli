@@ -156,6 +156,37 @@ def dataset_lookup_adapter(ss: "SupersetClient"):
     return _Adapter()
 
 
+def portable_dataset_lookup(ss: "SupersetClient"):
+    """UUID → {workspace, tier, schema, table} — portable across Superset installs.
+
+    Wraps live_dataset_lookup and converts internal Superset database names
+    (e.g. 'mittelwerk-sales Gold (workspace-...)') back to {workspace, tier} refs.
+    Falls back to the raw database-name format if _parse_db_name can't match.
+    """
+    from chartwright.decompile import live_dataset_lookup
+    adapter = dataset_lookup_adapter(ss)
+    raw_lookup = live_dataset_lookup(adapter)
+
+    def lookup(u: str) -> dict | None:
+        ds = raw_lookup(u)
+        if ds is None:
+            return None
+        db_name = ds.get("database") or ""
+        parsed = _parse_db_name(db_name) if db_name else None
+        if parsed:
+            workspace_name, tier = parsed
+            return {
+                "workspace": workspace_name,
+                "tier": tier,
+                "schema": ds.get("schema"),
+                "table": ds["table"],
+            }
+        return ds
+
+    lookup.truncated = 0
+    return lookup
+
+
 def build_dashboard_bundle(spec: "DashboardSpec", ss: "SupersetClient") -> bytes:
     """Compile a DashboardSpec into a Superset import ZIP using our API client."""
     from chartwright import ids as cw_ids
@@ -223,17 +254,16 @@ def build_dashboard_bundle(spec: "DashboardSpec", ss: "SupersetClient") -> bytes
 
 def build_resolution(spec: DashboardSpec, ss: "SupersetClient") -> Resolution:
     """Build a chartwright Resolution by resolving datasets via our Bearer-token API client."""
+    from chartwright.spec import DATASET_FILTER_TYPES
     res = Resolution()
     cache: dict[str, ResolvedDataset | None] = {}
 
-    for chart in spec.charts:
-        ref = chart.dataset
+    def _resolve_ref(ref: "DatasetRef", owner: str) -> None:
         key = ref.key()
-
         if key in cache:
             if cache[key] is not None:
                 res.datasets[key] = cache[key]
-            continue
+            return
 
         datasets = ss.find_datasets_by_name(ref.table)
         if ref.schema_:
@@ -241,20 +271,20 @@ def build_resolution(spec: DashboardSpec, ss: "SupersetClient") -> Resolution:
 
         if not datasets:
             res.errors.append(ResolutionError(
-                "dataset_not_found", chart.name, ref.table,
+                "dataset_not_found", owner, ref.table,
                 f"no dataset named {ref.table!r}",
             ))
             cache[key] = None
-            continue
+            return
 
         if len(datasets) > 1:
             res.errors.append(ResolutionError(
-                "dataset_ambiguous", chart.name, ref.table,
+                "dataset_ambiguous", owner, ref.table,
                 f"{len(datasets)} datasets named {ref.table!r}",
                 [str(d.get("id")) for d in datasets],
             ))
             cache[key] = None
-            continue
+            return
 
         ds_summary = datasets[0]
         ds_id = ds_summary["id"]
@@ -266,7 +296,6 @@ def build_resolution(spec: DashboardSpec, ss: "SupersetClient") -> Resolution:
             c["column_name"] for c in full.get("columns", [])
             if c.get("column_name") and (c.get("is_dttm") or c.get("type_generic") == 2)
         ]
-
         db_info = full.get("database") or {}
 
         resolved = ResolvedDataset(
@@ -282,5 +311,12 @@ def build_resolution(spec: DashboardSpec, ss: "SupersetClient") -> Resolution:
         )
         cache[key] = resolved
         res.datasets[key] = resolved
+
+    for chart in spec.charts:
+        _resolve_ref(chart.dataset, chart.name)
+
+    for f in spec.filters:
+        if f.type in DATASET_FILTER_TYPES:
+            _resolve_ref(f.dataset, f"filter:{f.name}")
 
     return res

@@ -303,6 +303,167 @@ The producer workspace must already be linked as a data source for the consumer 
 
 ---
 
+## Superset Charts & Dashboards
+
+Commands for managing Superset datasets, charts, and dashboards as code.
+Charts and dashboards are defined in YAML files using a `kind:` discriminator
+(similar to Kubernetes manifests). Multiple documents can live in one file or
+across many files.
+
+### `steve push` — push charts and dashboards in one command
+
+The primary command. Reads all YAML files matching the glob, processes
+`kind: Chart` documents first (ensuring datasets exist, then creating/updating
+charts), then `kind: Dashboard` documents.
+
+```bash
+steve push                   # charts/*.yaml (default)
+steve push 'charts/*.yaml'
+```
+
+Output:
+
+```
+Found 5 Chart doc(s)
+  ensuring dataset: main.gold_revenue (workspace=mittelwerk-sales, tier=gold)
+  ...
+  ✓ created: gold_revenue
+  ...
+  Found 1 Dashboard doc(s), chart registry: 5 charts
+  Pushing dashboard: Executive Cockpit
+    resolved: gold_revenue → id=74
+  ✓ pushed: Executive Cockpit
+✓ Push complete.
+```
+
+### `steve charts create` — scaffold charts.yaml from table names
+
+Generates a `kind: Chart` YAML entry for each table without touching Superset.
+If a Superset dataset already exists for the table, its columns are populated automatically;
+otherwise a stub is written (edit the `columns:` list before pushing).
+
+Table names are passed as arguments or piped from stdin:
+
+```bash
+# Explicit table names
+steve charts create gold_revenue gold_customers --tier gold --workspace mittelwerk-sales
+
+# Pipe from steve tables ls — replaces the old xargs pattern
+uv run steve tables ls --tier gold | uv run steve charts create --tier gold --workspace mittelwerk-sales
+```
+
+If `charts/charts.yaml` already exists, new tables are appended and existing entries are
+left untouched. Run `steve charts push` afterwards to create/update everything in Superset.
+
+### `steve charts pull` — export charts from Superset
+
+Exports existing Superset charts as `kind: Chart` YAML. The `workspace` and
+`tier` fields are extracted from the database connection name so the YAML is
+portable across installations.
+
+```bash
+steve charts pull                     # all charts → charts/charts.yaml
+steve charts pull --name '*gold*'     # filter by name pattern
+steve charts pull --chart-id 7        # specific chart by ID
+steve charts pull -o charts/          # output directory (default: charts/)
+```
+
+### `steve charts push` — push charts and dashboards
+
+Detects `kind:` in each document and handles both types: `kind: Chart` docs
+first (ensures datasets, creates/updates charts), then `kind: Dashboard` docs.
+Also accepts a `.zip` Superset chart bundle.
+
+```bash
+steve charts push                     # charts/*.yaml (default)
+steve charts push 'charts/*.yaml'
+steve charts push bundle.zip          # native Superset chart bundle
+```
+
+### YAML format
+
+**`kind: Chart`** — defines a single Superset table chart. The `dataset` block
+uses `workspace` + `tier` instead of a database UUID so the file is reusable
+across installations.
+
+```yaml
+---
+kind: Chart
+name: gold_revenue
+type: table
+dataset:
+  workspace: mittelwerk-sales   # producer workspace name
+  tier: gold                    # gold / silver / bronze
+  schema: main
+  table: gold_revenue
+columns:
+  - invoice_id
+  - invoice_date
+  - revenue
+  - gross_profit
+```
+
+**`kind: Dashboard`** — references charts by name. Charts must exist as
+`kind: Chart` documents in the same YAML glob.
+
+```yaml
+---
+kind: Dashboard
+spec_version: "1"
+dashboard:
+  title: Executive Cockpit
+  slug: exec-cockpit
+charts:
+  - gold_revenue
+  - gold_sales_pipeline
+  - gold_customers
+layout:
+  rows:
+    - [gold_revenue, gold_sales_pipeline]
+    - [gold_customers]
+```
+
+Chart entries can include an optional `pattern` for glob fallback:
+
+```yaml
+charts:
+  - name: gold_revenue
+    pattern: '*revenue*'   # fallback if exact name not found
+```
+
+### Typical workflow
+
+**Version-controlled charts** (known table list, committed YAML):
+
+```bash
+# 1. Scaffold charts.yaml from table names (fetches columns if datasets exist)
+uv run steve tables ls --tier gold | uv run steve charts create --tier gold --workspace my-producer
+
+# 2. Edit charts/charts.yaml, add a kind: Dashboard doc
+
+# 3. Push everything (ensures datasets, creates/updates charts and dashboard)
+steve charts push 'charts/*.yaml'
+```
+
+Wire into `jobs.yaml` for scheduled sync:
+
+```yaml
+jobs:
+  - name: sync-charts-and-dashboard
+    description: "Ensure datasets, create/update charts and dashboard from YAML"
+    cron: "0 3 * * *"
+    command: [uv, run, steve, charts, push, "charts/*.yaml"]
+```
+
+**Dynamic charts** (tables appear at runtime from `steve import`, no committed YAML):
+
+```bash
+# After import, discover tables and sync charts via a temp dir — no working-tree files
+D=$(mktemp -d) && uv run steve tables ls --tier bronze | uv run steve charts create --tier bronze -o "$D" && uv run steve charts push "$D/*.yaml"
+```
+
+---
+
 ## Environment variables
 
 | Variable | Used by | Description |

@@ -3195,8 +3195,8 @@ def config_ls(section: str | None):
 from steve_cli.charts import charts_group
 main.add_command(charts_group)
 
-from steve_cli.dashboards import dashboards_group
-main.add_command(dashboards_group)
+from steve_cli.push import push
+main.add_command(push)
 
 _register_aliases()
 

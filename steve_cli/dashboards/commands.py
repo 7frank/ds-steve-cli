@@ -162,57 +162,21 @@ def dashboards_pull(dashboard_ids: tuple, name_pattern: str | None, output_dir: 
     click.secho(f"\n✓ Exported {len(ids)} dashboard(s) → {out_file}", fg="green")
 
 
-@dashboards_group.command("push")
-@click.argument("pattern", default="charts/*.yaml")
-def dashboards_push(pattern: str):
-    """Create or update Superset dashboards from kind: Dashboard YAML.
-
-    Charts are looked up by name in Superset (exact match, then optional per-chart
-    'pattern' glob). Fails clearly if any chart is not found.
-
-    Chart references in the dashboard can be:
-      - A string name:  - gold_revenue
-      - A dict with optional glob fallback:
-          - name: gold_revenue
-            pattern: '*revenue*'
-
-    PATTERN is a glob for YAML files containing kind: Dashboard documents.
-
-    \b
-    Examples:
-      steve dashboards push                   # charts/*.yaml (default)
-      steve dashboards push 'charts/*.yaml'
-    """
-    _load_env()
+def _do_dashboards_push(all_dashboard_docs: list[dict], all_docs: list[dict]) -> None:
+    """Core dashboard push logic — called by both `dashboards push` and `steve push`."""
     from steve_cli.superset.client import _make_superset_client
     from steve_cli.superset.chartwright_bridge import (
-        build_dashboard_bundle,
         _normalize_dataset_ref,
+        build_dashboard_bundle,
         load_spec,
     )
 
     ss = _make_superset_client()
-    cwd = Path.cwd()
-
-    files = sorted(cwd.glob(pattern))
-    if not files:
-        click.secho(f"No files matched '{pattern}'", fg="yellow")
-        return
-
-    # Build chart registry from kind: Chart documents (for spec expansion)
-    all_docs: list[dict] = []
-    for f in files:
-        all_docs.extend(d for d in yaml.safe_load_all(f.read_text()) if isinstance(d, dict))
 
     chart_registry: dict[str, dict] = {
         d["name"]: {k: v for k, v in d.items() if k != "kind"}
         for d in all_docs if d.get("kind") == "Chart" and d.get("name")
     }
-
-    all_dashboard_docs = [d for d in all_docs if d.get("kind") == "Dashboard"]
-    if not all_dashboard_docs:
-        click.secho("No 'kind: Dashboard' documents found in matched files.", fg="yellow")
-        return
 
     click.echo(f"  Found {len(all_dashboard_docs)} Dashboard doc(s), "
                f"chart registry: {len(chart_registry)} charts")
@@ -222,7 +186,6 @@ def dashboards_push(pattern: str):
         title = dashboard_meta.get("title", "<unnamed>")
         slug = dashboard_meta.get("slug")
 
-        # Collect chart names and optional patterns from the dashboard's charts list
         chart_entries: list[tuple[str, str | None]] = []
         for entry in doc.get("charts", []):
             if isinstance(entry, str):
@@ -232,14 +195,12 @@ def dashboards_push(pattern: str):
 
         click.echo(f"  Pushing dashboard: {title}")
 
-        # Verify all referenced charts exist in Superset (fail early with clear error)
         for name, glob_pattern in chart_entries:
             chart = _resolve_chart(name, glob_pattern, ss)
             actual_name = chart["slice_name"]
             suffix = f" (was '{actual_name}')" if actual_name != name else ""
             click.echo(f"    resolved: {name}{suffix} → id={chart['id']}")
 
-        # Build full chartwright spec from the chart registry entries
         full_charts = []
         for name, _ in chart_entries:
             if name not in chart_registry:
@@ -252,15 +213,58 @@ def dashboards_push(pattern: str):
                 chart_spec["dataset"] = _normalize_dataset_ref(chart_spec["dataset"])
             full_charts.append(chart_spec)
 
+        # Normalize filter datasets the same way chart datasets are normalized
+        raw_filters = doc.get("filters") or []
+        normalized_filters = []
+        for f in raw_filters:
+            f = dict(f)
+            if "dataset" in f:
+                f["dataset"] = _normalize_dataset_ref(f["dataset"])
+            normalized_filters.append(f)
+
         spec_dict = {
             "spec_version": "1",
             "dashboard": {"title": title, "slug": slug},
             "charts": full_charts,
             "layout": doc.get("layout", {}),
         }
+        if normalized_filters:
+            spec_dict["filters"] = normalized_filters
         spec = load_spec(spec_dict)
         bundle = build_dashboard_bundle(spec, ss)
         ss.import_dashboard_bundle(bundle, overwrite=True)
         click.echo(f"  ✓ pushed: {title}")
+
+
+@dashboards_group.command("push")
+@click.argument("pattern", default="charts/*.yaml")
+def dashboards_push(pattern: str):
+    """Create or update Superset dashboards from kind: Dashboard YAML.
+
+    PATTERN is a glob for YAML files containing kind: Dashboard documents.
+
+    \b
+    Examples:
+      steve dashboards push                   # charts/*.yaml (default)
+      steve dashboards push 'charts/*.yaml'
+    """
+    _load_env()
+    cwd = Path.cwd()
+
+    files = sorted(cwd.glob(pattern))
+    if not files:
+        click.secho(f"No files matched '{pattern}'", fg="yellow")
+        return
+
+    all_docs: list[dict] = []
+    for f in files:
+        all_docs.extend(d for d in yaml.safe_load_all(f.read_text()) if isinstance(d, dict))
+
+    all_dashboard_docs = [d for d in all_docs if d.get("kind") == "Dashboard"]
+    if not all_dashboard_docs:
+        click.secho("No 'kind: Dashboard' documents found in matched files.", fg="yellow")
+        return
+
+    _do_dashboards_push(all_dashboard_docs, all_docs)
 
     click.secho("✓ Push complete.", fg="green")
